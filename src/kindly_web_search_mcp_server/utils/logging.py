@@ -3,11 +3,35 @@ from __future__ import annotations
 import logging
 import os
 
+#: Loggers that report a client closing a Streamable HTTP stream mid-response.
+CLOSED_RESOURCE_LOGGERS = (
+    "mcp.server.streamable_http",
+    "starlette.middleware.errors",
+    "uvicorn.error",
+)
+
 
 class ClosedResourceFilter(logging.Filter):
-    """Filter out expected ClosedResourceError messages from SSE transport."""
+    """Filter out expected ClosedResourceError messages from SSE transport.
+
+    The SDK and uvicorn usually log these as a generic message ("Error in
+    standalone SSE writer", "Exception in ASGI application") with the
+    ``anyio.ClosedResourceError`` only in the attached traceback, so the
+    exception type is checked as well as the message text.
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        """Drop a record caused by a client closing its stream.
+
+        Args:
+            record: The log record being emitted.
+
+        Returns:
+            ``False`` for a closed-stream record, ``True`` otherwise.
+        """
+        exc = record.exc_info[1] if record.exc_info else None
+        if exc is not None and type(exc).__name__ == "ClosedResourceError":
+            return False
         msg = record.getMessage()
         return not ("ClosedResourceError" in msg or "Unexpected ASGI message" in msg)
 
@@ -42,8 +66,9 @@ def configure_logging() -> None:
         level = logging.ERROR if name == "asyncio" else logging.WARNING
         logging.getLogger(name).setLevel(level)
 
-    # Filter expected SSE transport errors from starlette/mcp server
-    mcp_logger = logging.getLogger("mcp.server.streamable_http")
-    mcp_logger.addFilter(ClosedResourceFilter())
-    starlette_logger = logging.getLogger("starlette.middleware.errors")
-    starlette_logger.addFilter(ClosedResourceFilter())
+    # Filter expected SSE transport errors from starlette/mcp server/uvicorn,
+    # once per logger so repeated configuration does not stack filters.
+    for name in CLOSED_RESOURCE_LOGGERS:
+        target = logging.getLogger(name)
+        if not any(isinstance(f, ClosedResourceFilter) for f in target.filters):
+            target.addFilter(ClosedResourceFilter())
