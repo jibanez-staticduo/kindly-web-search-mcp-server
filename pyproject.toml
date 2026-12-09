@@ -4,10 +4,33 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kindly-web-search-mcp-server"
-version = "0.1.8"
+version = "0.1.9"
 description = "MCP server: Serper web search + robust content retrieval."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
+# Every bound below comes from §10.2 of `.system_design/TEST_SUITE.md` and is
+# asserted against it, in both directions, by `tests/test_dependency_constraints.py`.
+#
+# These are the bounds that reach users. The documented install path
+# (`uvx --from git+https://...`) re-resolves every one of them from PyPI on each
+# start and ignores any lock file, so a breaking major arrives with no commit here,
+# no CI run and no alert — the first signal is a user whose server stops starting.
+# Nine of these ten were bare names while the identical rule was already enforced
+# for the tooling extras below: the dependencies developers install were guarded
+# and the dependencies users install were not.
+#
+# Each ceiling is the next major of the version the entry was verified against, and
+# each floor is that version's minor series — for nine of the ten. `mcp`'s floor is
+# the older `>=1.25`, the oldest release verified against this server, which the
+# guard pins separately; applying the nine-package rule to it would raise it to
+# `>=1.29` and fail `test_mcp_requirement_still_allows_supported_version`. Same
+# purpose, different number, and the difference is deliberate.
+# "Verified" means a clean resolve into a fresh CPython 3.13 environment on
+# 2026-09-06, after which the server module, `CORSMiddleware` and `FastMCP` were all
+# imported successfully — on CPython 3.13 **and** 3.14, both of which this project
+# supports and neither of which any wired CI leg resolves on. Same ten versions on
+# both, compiled wheels included. Raising a bound is a deliberate PR that runs the full suite
+# against the new version; Dependabot may propose, never auto-merge.
 dependencies = [
     # `<2`: the MCP SDK dropped `mcp.server.fastmcp` in 2.0.0, and `server.py` imports
     # `FastMCP` from it. The documented install path (`uvx --from git+https://...`)
@@ -20,15 +43,53 @@ dependencies = [
     # `server.py` imports both directly to wrap the ASGI app in CORS middleware and
     # serve it. They arrive transitively via `mcp` today, which is exactly the kind of
     # undeclared dependency `tests/test_dependency_constraints.py` exists to catch.
-    "starlette",
-    "uvicorn",
-    "pydantic",
-    "httpx[socks]",
-    "beautifulsoup4",
-    "markdownify",
-    "trafilatura",
-    "nodriver",
-    "PyMuPDF",
+    #
+    # `starlette<2` and not `<1`: 1.0 shipped 22 March 2026 and is the current line —
+    # a clean resolve selects 1.6.0, and this project crossed that major without
+    # noticing while the entry was unbounded. The 1.0 break was the removal of
+    # `on_startup`/`on_shutdown` in favour of `lifespan`, and this server uses
+    # neither: it only wraps the ASGI app `FastMCP` builds. 1.0 did also change
+    # `CORSMiddleware` itself — it now returns an explicit origin when credentials
+    # are allowed, rather than a wildcard — which is the one 1.0 change that touches
+    # the single starlette symbol `server.py` imports. The suite is green on 1.6.0,
+    # so it is compatible in practice; it is named here because a justification that
+    # only mentioned the change NOT affecting us would be the weaker half of the
+    # truth. Bounding below 1.0 would roll users back off the release they already
+    # run, to avoid a break that does not apply to this code.
+    "starlette>=1.6,<2",
+    # 🔴 `uvicorn`, `nodriver`, `httpx` and `PyMuPDF` have ceilings that are NOMINAL:
+    # the first two are pre-1.0 where a minor may break, `PyMuPDF` removes API in 1.x
+    # minors, and `httpx` is unlikely ever to ship 1.0 — its maintained successor is a
+    # differently named distribution, `httpx2`. Do not read `<1` or `<2` on these four
+    # as protection. Kept anyway because they still block a surprise major at no cost,
+    # and because pinning each to one minor would force a PR per upstream minor on a
+    # path that re-resolves at every user launch. §10.2 records the full reasoning and
+    # what protects them instead.
+    "uvicorn>=0.52,<1",
+    # `mcp` requires `pydantic>=2.11,<3`; this floor is the verified release, which is
+    # inside that range, so the two constraints resolve together rather than fighting.
+    "pydantic>=2.13,<3",
+    # The `[socks]` extra is load-bearing: it installs `socksio`, without which a
+    # SOCKS proxy configuration fails at request time rather than at install time.
+    "httpx[socks]>=0.28,<1",
+    # `beautifulsoup4` and `markdownify` are the fallback extraction path in
+    # `scrape/extract.py`, used when `trafilatura` returns nothing; `markdownify`
+    # also serves the StackExchange loader. Both are imported behind try/except,
+    # so a breaking major degrades content quality silently rather than failing at
+    # import -- which is why a ceiling matters more here, not less.
+    "beautifulsoup4>=4.15,<5",
+    "markdownify>=1.2,<2",
+    # Primary main-content extraction: a breaking major here is the difference
+    # between a page and an empty string, and `scrape/extract.py` imports it behind
+    # try/except, so the failure would arrive as blank content, not a crash.
+    "trafilatura>=2.2,<3",
+    # The headless Chromium worker behind the universal HTML loader. Pre-1.0 and
+    # fast-moving; `<1` is the nominal ceiling described in the block above, and
+    # `scrape/nodriver_worker.py` is the only consumer.
+    "nodriver>=0.50,<1",
+    # PDF to text for the arXiv loader. `<2` is nominal -- PyMuPDF has been 1.x
+    # throughout and removes API in minors -- see the block above and §10.2.
+    "PyMuPDF>=1.28,<2",
 ]
 
 [project.optional-dependencies]
@@ -62,7 +123,8 @@ dev = [
 mutation = ["mutmut>=3,<4"]
 # The pinned environment §10.4's coverage baseline is measured in.
 # `requirements-ratchet.txt` is the frozen transitive closure of this extra and is
-# what CI installs; this list is the input that regenerates it.
+# what that lane is designed to install — no workflow installs it yet, and `ci.yml`
+# says so; this list is the input that regenerates it.
 #
 # `coverage` is pinned exactly rather than range-bounded because a patch release
 # that moved a two-decimal total would fail the ratchet for reasons unrelated to
@@ -78,7 +140,6 @@ ratchet = [
     "hypothesis>=6.167,<7",
     "coverage==7.13.5",
     "diff-cover>=10.4,<11",
-    "mypy>=2.3.1,<3",
     "packaging>=24",
 ]
 # Optional extras for improved PDF-to-Markdown conversion on supported Python versions.
@@ -146,3 +207,82 @@ markers = [
     "extraction: live content-extraction canary; browser, no credential",
     "slow: over a second",
 ]
+
+# The first mypy configuration in this repository, added with the worker-process
+# Protocol. Section 10.3 of `.system_design/TEST_SUITE.md` is the policy: the
+# type-check job is deliberately narrow. It runs over the modules that declare or
+# implement the test-double Protocols, not the whole tree -- repo-wide type
+# checking on ~6,849 largely unannotated lines is its own project. This job
+# exists for one purpose, catching the signature drift that `runtime_checkable`
+# cannot see, and is scoped to earn its place immediately.
+[tool.mypy]
+python_version = "3.13"
+# `files` makes the narrow target reproducible: a bare `mypy` from the repository
+# root checks exactly the surface the job is scoped to, so the harness and a
+# developer's local run cannot diverge.
+files = [
+    "src/kindly_web_search_mcp_server/scrape/types.py",
+    # The seam itself. Production annotates the process it spawns with
+    # `WorkerProcess`, so this is what makes mypy compare the Protocol against
+    # what production actually reads -- the direction an introspection test
+    # cannot reach, because it sees only the Protocol.
+    "src/kindly_web_search_mcp_server/scrape/worker_runner.py",
+    "tests/doubles",
+]
+# There is no `py.typed` marker under `src/`, and the project is installed as a
+# modern editable. Without this, mypy reports `Skipping analyzing
+# "kindly_web_search_mcp_server.scrape": module is installed, but missing library
+# stubs or py.typed marker [import-untyped]`, `WorkerProcess` degrades to `Any`,
+# and EVERY conformance assignment passes vacuously -- the positive harness case
+# goes green on a completely broken configuration. Adding `py.typed` is the
+# alternative and is deliberately not taken: it publishes this project's types to
+# downstream consumers, a wider commitment than a test harness should make.
+#
+# `$MYPY_CONFIG_FILE_DIR` is required, not cosmetic. A relative `mypy_path`
+# resolves against the mypy process's working directory, not this file's
+# location, so a child invocation started elsewhere would silently lose the path.
+# The harness pins `cwd` to the repository root as well; either alone is a
+# single point of failure.
+mypy_path = "$MYPY_CONFIG_FILE_DIR/src"
+# Catches a per-module section below whose `module` key matches nothing -- the
+# silent failure this configuration is most exposed to, because a mistyped key
+# disables its settings with no warning and a test that merely reads the setting
+# out of this file still passes.
+#
+# mypy's documentation says reporting this "requires turning off incremental
+# mode". Measured on the pinned 2.3.1, it reports either way, cold cache and
+# warm, so `incremental = false` is NOT set: it cost 1.74s against 0.15s per
+# invocation, and the harness makes seven of them. Because that leaves the guard
+# resting on undocumented behaviour, `test_unused_configuration_sections_are_reported`
+# proves the reporting still happens rather than assuming it -- if a future mypy
+# starts honouring its own documentation, that case goes red instead of this
+# guard going quiet.
+warn_unused_configs = true
+# A file that MUST fail type-checking cannot sit in the path the job checks, or
+# the job is red forever. Note that `exclude` removes a file from DISCOVERY only:
+# it is ignored for a file named explicitly on the command line, which is how the
+# harness reaches these fixtures, and it does not remove them from CONFIGURATION.
+#
+# Do NOT add a per-module override for them here. It would match nothing on an
+# ordinary run, `warn_unused_configs` would report it, and
+# `test_ordinary_target_reports_no_unused_configuration_sections` would go red.
+# The one fixture needing non-default strictness declares it inline with a
+# `# mypy:` comment instead; the other three fail under mypy's own defaults and
+# need no configuration at all.
+exclude = ["(^|/)tests/typing_negative/"]
+
+# The Protocol and the double built against it. `disallow_any_expr` is what
+# catches an `Any` arriving by INFERENCE inside these modules -- neither
+# `disallow_any_explicit` (written-out `Any` annotations only) nor
+# `disallow_untyped_defs` (unannotated definitions only) sees that case.
+#
+# It is NOT what rejects a mock substituted for the double: `AsyncMock()` has
+# type `AsyncMock`, not `Any`, so no expression here is ever flagged. The
+# `assert_type` block in `tests/doubles/worker_process.py` is that mechanism.
+# Both are needed; neither is redundant.
+[[tool.mypy.overrides]]
+module = [
+    "kindly_web_search_mcp_server.scrape.types",
+    "tests.doubles.worker_process",
+]
+disallow_any_expr = true

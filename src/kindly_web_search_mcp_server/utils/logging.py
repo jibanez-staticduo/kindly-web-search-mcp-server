@@ -9,9 +9,7 @@ class ClosedResourceFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        if "ClosedResourceError" in msg or "Unexpected ASGI message" in msg:
-            return False
-        return True
+        return not ("ClosedResourceError" in msg or "Unexpected ASGI message" in msg)
 
 
 def configure_logging() -> None:

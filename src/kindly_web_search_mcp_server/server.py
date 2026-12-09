@@ -9,19 +9,20 @@ import sys
 import time
 from typing import Literal
 
-import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+import uvicorn
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .content.resolver import resolve_page_content_markdown
 from .models import GetContentResponse, WebSearchResponse
+from .content.resolver import resolve_page_content_markdown
+from .scrape.chromium_pool import close_browsers_on_termination
 from .search import any_provider_configured, provider_env_vars, search_web
 from .utils.diagnostics import (
-    MAX_SAMPLE_CHARS,
     Diagnostics,
+    MAX_SAMPLE_CHARS,
     diagnostics_enabled,
     mask_env_values,
     new_request_id,
@@ -214,9 +215,7 @@ def _resolve_transport(raw: str | None) -> Transport:
 
 def _resolve_host_port(host: str | None, port: int | None) -> tuple[str, int]:
     resolved_host = host or os.environ.get("FASTMCP_HOST", "127.0.0.1")
-    resolved_port_raw = (
-        str(port) if port is not None else os.environ.get("FASTMCP_PORT", "8000")
-    )
+    resolved_port_raw = str(port) if port is not None else os.environ.get("FASTMCP_PORT", "8000")
     try:
         resolved_port = int(resolved_port_raw)
     except ValueError:
@@ -305,8 +304,7 @@ def main(argv: list[str] | None = None) -> None:
     if (
         transport == "stdio"
         and sys.stdin.isatty()
-        and os.environ.get("MCP_ALLOW_TTY_STDIO", "").strip().lower()
-        not in ("1", "true", "yes")
+        and os.environ.get("MCP_ALLOW_TTY_STDIO", "").strip().lower() not in ("1", "true", "yes")
     ):
         print(
             "Error: `--stdio` transport is intended to be launched by an MCP client (stdin/stdout JSON-RPC).",
@@ -328,37 +326,45 @@ def main(argv: list[str] | None = None) -> None:
     if warning:
         LOGGER.warning(warning)
 
-    if transport in ("sse", "streamable-http"):
-        host, port = _resolve_host_port(args.host, args.port)
-        # FastMCP settings are the source of truth for host/port in HTTP transports.
-        # We mutate them at runtime to allow env/CLI overrides even if defaults were
-        # passed during FastMCP initialization.
-        for key, value in (("host", host), ("port", port)):
-            if hasattr(mcp, "settings") and hasattr(mcp.settings, key):
-                setattr(mcp.settings, key, value)
+    # A signal that ends the server must not leave its pooled browsers running.
+    with close_browsers_on_termination():
+        if transport in ("sse", "streamable-http"):
+            host, port = _resolve_host_port(args.host, args.port)
+            # FastMCP settings are the source of truth for host/port in HTTP transports.
+            # We mutate them at runtime to allow env/CLI overrides even if defaults were
+            # passed during FastMCP initialization.
+            for key, value in (("host", host), ("port", port)):
+                if hasattr(mcp, "settings") and hasattr(mcp.settings, key):
+                    setattr(mcp.settings, key, value)
 
-        # Branch on the resolved transport, not on `hasattr`: `streamable_http_app`
-        # exists on every supported SDK version, so probing for it always selected
-        # Streamable HTTP, making `--sse` serve /mcp while /sse returned 404. Passing
-        # `args.mount_path` here is also what keeps `--mount-path` from being a no-op.
-        asgi_app = (
-            mcp.sse_app(args.mount_path)
-            if transport == "sse"
-            else _build_streamable_http_app()
-        )
+            # Branch on the resolved transport, not on `hasattr`: `streamable_http_app`
+            # exists on every supported SDK version, so probing for it always selected
+            # Streamable HTTP, making `--sse` serve /mcp while /sse returned 404. Passing
+            # `args.mount_path` here is also what keeps `--mount-path` from being a no-op.
+            asgi_app = (
+                mcp.sse_app(args.mount_path)
+                if transport == "sse"
+                else _build_streamable_http_app()
+            )
 
-        # NB: allow_credentials=True will require explicit methods & headers
-        app = CORSMiddleware(
-            asgi_app,
-            allow_origin_regex=_cors_origin_regex(CORS_ALLOW_ORIGINS),
-            allow_credentials=False,
-            allow_methods=["*"],
-            allow_headers=["*"],
-            expose_headers=["mcp-session-id", "mcp-protocol-version"],
-        )
-        uvicorn.run(app, host=host, port=port)
-    else:
-        mcp.run(transport=transport)
+            # NB: allow_credentials=True will require explicit methods & headers
+            app = CORSMiddleware(
+                asgi_app,
+                allow_origin_regex=_cors_origin_regex(CORS_ALLOW_ORIGINS),
+                allow_credentials=False,
+                allow_methods=["*"],
+                allow_headers=["*"],
+                expose_headers=["mcp-session-id", "mcp-protocol-version"],
+            )
+            uvicorn.run(app, host=host, port=port)
+        else:
+            try:
+                mcp.run(transport=transport, mount_path=args.mount_path)
+            except TypeError:
+                # Backward-compat: older MCP SDKs may not accept `mount_path`.
+                mcp.run(transport=transport)
+
+
 
 
 def _get_int_env(key: str, default: int) -> int:
@@ -414,7 +420,6 @@ def _timeout_markdown_note(url: str, *, scope: str | None = None) -> str:
     detail = f": {scope}" if scope else ""
     return f"_Failed to retrieve page content: TimeoutError{detail}_\n\nSource: {url}\n"
 
-
 @mcp.tool()
 async def web_search(
     query: str,
@@ -443,7 +448,8 @@ async def web_search(
     Prerequisites:
     - Requires at least one configured search provider in the server environment:
       `SERPER_API_KEY` (Serper), `SERPBASE_API_KEY` (SerpBase), `TAVILY_API_KEY` (Tavily),
-      `SEARXNG_BASE_URL` (SearXNG), `SOFYA_API_KEY` (Sofya), or `YDC_API_KEY` (You.com).
+      `SEARXNG_BASE_URL` (SearXNG), `SOFYA_API_KEY` (Sofya), `YDC_API_KEY` (You.com),
+      `SERPLY_API_KEY` (Serply), or `APIFARE_TOKEN` (apifare, prepaid balance).
       If none is set, this tool will fail.
 
     Returns:
@@ -453,13 +459,13 @@ async def web_search(
 
     Notes:
     - Content extraction is best-effort and may be truncated to avoid context “bombs”.
-    - Provider routing (strict order): Serper → SerpBase → Tavily → SearXNG → Sofya → You.com.
+    - Provider routing (strict order): Serper → SerpBase → Tavily → SearXNG → Sofya → You.com → Serply → apifare.
       No cross-provider fallback.
     - If the search provider fails (missing key, quota/rate-limit, network issues), the tool will error.
     - For a deeper look at one result, call `get_content()` on the chosen `link`.
     - This tool is often called under a hard per-call deadline; page_content resolution is bounded by
       `KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS` (default 120, clamped 1..KINDLY_TOOL_TOTAL_TIMEOUT_MAX_SECONDS) and concurrency is capped by
-      `KINDLY_WEB_SEARCH_MAX_CONCURRENCY` (default 3 when unset; clamped 1..10).
+    `KINDLY_WEB_SEARCH_MAX_CONCURRENCY` (default 3 when unset; clamped 1..10).
     """
 
     started = time.monotonic()
@@ -472,15 +478,11 @@ async def web_search(
             # in diagnostics without a second edit here.
             **{name: os.environ.get(name, "") for name in provider_env_vars()},
             "GITHUB_TOKEN": os.environ.get("GITHUB_TOKEN", ""),
-            "KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS": os.environ.get(
-                "KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS", ""
-            ),
+            "KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS": os.environ.get("KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS", ""),
             "KINDLY_TOOL_TOTAL_TIMEOUT_MAX_SECONDS": os.environ.get(
                 "KINDLY_TOOL_TOTAL_TIMEOUT_MAX_SECONDS", ""
             ),
-            "KINDLY_WEB_SEARCH_MAX_CONCURRENCY": os.environ.get(
-                "KINDLY_WEB_SEARCH_MAX_CONCURRENCY", ""
-            ),
+            "KINDLY_WEB_SEARCH_MAX_CONCURRENCY": os.environ.get("KINDLY_WEB_SEARCH_MAX_CONCURRENCY", ""),
         }
         parent_diag.emit(
             "web_search.start",
@@ -532,7 +534,9 @@ async def web_search(
             else:
                 try:
                     page_md = await asyncio.wait_for(
-                        resolve_page_content_markdown(r.link, diagnostics=result_diag),
+                        resolve_page_content_markdown(
+                            r.link, diagnostics=result_diag
+                        ),
                         timeout=remaining,
                     )
                 except asyncio.TimeoutError:
@@ -548,12 +552,10 @@ async def web_search(
                     detail = full_detail
                     if len(detail) > 200:
                         detail = detail[:200].rstrip() + "…"
-                    suffix = (
-                        f": {type(exc).__name__}: {detail}"
-                        if detail
-                        else f": {type(exc).__name__}"
+                    suffix = f": {type(exc).__name__}: {detail}" if detail else f": {type(exc).__name__}"
+                    page_md = (
+                        f"_Failed to retrieve page content{suffix}_\n\nSource: {r.link}\n"
                     )
-                    page_md = f"_Failed to retrieve page content{suffix}_\n\nSource: {r.link}\n"
                     if result_diag:
                         result_diag.emit(
                             "content.error",
@@ -633,15 +635,11 @@ async def get_content(url: str) -> dict:
     diag = Diagnostics(request_id, diag_enabled, stream=sys.stderr)
     if diag_enabled:
         env_snapshot = {
-            "KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS": os.environ.get(
-                "KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS", ""
-            ),
+            "KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS": os.environ.get("KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS", ""),
             "KINDLY_TOOL_TOTAL_TIMEOUT_MAX_SECONDS": os.environ.get(
                 "KINDLY_TOOL_TOTAL_TIMEOUT_MAX_SECONDS", ""
             ),
-            "KINDLY_BROWSER_EXECUTABLE_PATH": os.environ.get(
-                "KINDLY_BROWSER_EXECUTABLE_PATH", ""
-            ),
+            "KINDLY_BROWSER_EXECUTABLE_PATH": os.environ.get("KINDLY_BROWSER_EXECUTABLE_PATH", ""),
         }
         diag.emit(
             "get_content.start",
@@ -651,8 +649,7 @@ async def get_content(url: str) -> dict:
 
     try:
         page_md = await asyncio.wait_for(
-            resolve_page_content_markdown(url, diagnostics=diag),
-            timeout=timeout_seconds,
+            resolve_page_content_markdown(url, diagnostics=diag), timeout=timeout_seconds
         )
     except asyncio.TimeoutError:
         page_md = _timeout_markdown_note(url, scope="tool time budget exceeded")
@@ -667,19 +664,13 @@ async def get_content(url: str) -> dict:
         detail = full_detail
         if len(detail) > 200:
             detail = detail[:200].rstrip() + "…"
-        suffix = (
-            f": {type(exc).__name__}: {detail}" if detail else f": {type(exc).__name__}"
-        )
+        suffix = f": {type(exc).__name__}: {detail}" if detail else f": {type(exc).__name__}"
         page_md = f"_Failed to retrieve page content{suffix}_\n\nSource: {url}\n"
         if diag_enabled:
             diag.emit(
                 "content.error",
                 "Content fetch failed",
-                {
-                    "error": type(exc).__name__,
-                    "detail": full_detail,
-                    "detail_len": len(full_detail),
-                },
+                {"error": type(exc).__name__, "detail": full_detail, "detail_len": len(full_detail)},
             )
 
     if page_md is None:
@@ -690,9 +681,7 @@ async def get_content(url: str) -> dict:
             f"\n\nSource: {url}\n"
         )
         if diag_enabled:
-            diag.emit(
-                "content.skip", "Content fetch skipped", {"reason": "probable PDF"}
-            )
+            diag.emit("content.skip", "Content fetch skipped", {"reason": "probable PDF"})
 
     if diag_enabled:
         diag.emit(
