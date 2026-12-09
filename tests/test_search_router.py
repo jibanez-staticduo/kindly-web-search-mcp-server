@@ -94,7 +94,22 @@ class TestSearchRouter(unittest.IsolatedAsyncioTestCase):
         mock_searxng.assert_not_awaited()
 
     async def test_does_not_fallback_when_serper_errors(self) -> None:
-        from kindly_web_search_mcp_server.search import search_web
+        """A provider failure is surfaced, not retried against the next provider.
+
+        The subject is unchanged: no second provider is tried. What changed is
+        the type carried out of the router. It used to be the provider's raw
+        ``httpx.HTTPStatusError``, whose message quotes the request URL and which
+        FastMCP renders into the error an MCP client receives. The router converts
+        that family into
+        ``SearchProviderTransportError`` and keeps the original as ``__cause__``,
+        so the assertion is retyped and the cause asserted alongside it rather
+        than the check being dropped. See
+        ``tests/test_provider_credential_disclosure.py``.
+        """
+        from kindly_web_search_mcp_server.search import (
+            SearchProviderTransportError,
+            search_web,
+        )
 
         os.environ["SERPER_API_KEY"] = "serper_test"
         os.environ["TAVILY_API_KEY"] = "tvly_test"
@@ -110,8 +125,16 @@ class TestSearchRouter(unittest.IsolatedAsyncioTestCase):
                 request=httpx.Request("POST", "https://google.serper.dev/search"),
                 response=httpx.Response(401),
             )
-            with self.assertRaises(httpx.HTTPStatusError):
+            with self.assertRaises(SearchProviderTransportError) as raised:
                 await search_web("q", num_results=1)
+
+        # The raised type is now built by the router rather than handed up by the
+        # provider, so on its own it no longer proves the provider was reached.
+        # The await and the cause restore that coupling: the status is read from
+        # the chained original, structurally, never out of a message.
+        mock_serper.assert_awaited()
+        self.assertIsInstance(raised.exception.__cause__, httpx.HTTPStatusError)
+        self.assertEqual(raised.exception.__cause__.response.status_code, 401)
 
         mock_tavily.assert_not_awaited()
         mock_searxng.assert_not_awaited()
@@ -159,6 +182,105 @@ class TestSearchRouter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out[0].link, "https://youcom.example")
         mock_youcom.assert_awaited()
 
+    async def test_uses_serply_when_only_serply_key(self) -> None:
+        """Select Serply when it is the only configured provider"""
+        from kindly_web_search_mcp_server.search import PROVIDERS, search_web
+
+        # `patch.dict` restores the environment, so no key leaks into later tests.
+        with patch.dict(os.environ):
+            for provider in PROVIDERS:
+                os.environ.pop(provider.env_var, None)
+            os.environ["SERPLY_API_KEY"] = "serply_test"
+
+            with patch(
+                "kindly_web_search_mcp_server.search.search_serply", new_callable=AsyncMock
+            ) as mock_serply:
+                mock_serply.return_value = [
+                    WebSearchResult(title="S", link="https://serply.example", snippet="sn", page_content="")
+                ]
+                out = await search_web("q", num_results=1)
+
+        self.assertEqual(out[0].link, "https://serply.example")
+        mock_serply.assert_awaited()
+
+    async def test_prefers_youcom_over_serply_when_both_keys(self) -> None:
+        """Keep an existing You.com deployment on You.com after Serply is added
+
+        Serply is appended last, so setting its key beside any earlier provider's
+        must not change which provider serves the query. You.com is the provider
+        immediately before it in the registry.
+        """
+        from kindly_web_search_mcp_server.search import PROVIDERS, search_web
+
+        with patch.dict(os.environ):
+            for provider in PROVIDERS:
+                os.environ.pop(provider.env_var, None)
+            os.environ["YDC_API_KEY"] = "ydc_test"
+            os.environ["SERPLY_API_KEY"] = "serply_test"
+
+            with patch(
+                "kindly_web_search_mcp_server.search.search_youcom", new_callable=AsyncMock
+            ) as mock_youcom, patch(
+                "kindly_web_search_mcp_server.search.search_serply", new_callable=AsyncMock
+            ) as mock_serply:
+                mock_youcom.return_value = [
+                    WebSearchResult(title="Y", link="https://youcom.example", snippet="sn", page_content="")
+                ]
+                out = await search_web("q", num_results=1)
+
+        self.assertEqual(out[0].link, "https://youcom.example")
+        mock_serply.assert_not_awaited()
+
+    async def test_uses_apifare_when_only_apifare_token(self) -> None:
+        """Select apifare when it is the only configured provider"""
+        from kindly_web_search_mcp_server.search import PROVIDERS, search_web
+
+        # `patch.dict` restores the environment, so no token leaks into later tests.
+        with patch.dict(os.environ):
+            for provider in PROVIDERS:
+                os.environ.pop(provider.env_var, None)
+            os.environ["APIFARE_TOKEN"] = "apifare_test"
+
+            with patch(
+                "kindly_web_search_mcp_server.search.search_apifare", new_callable=AsyncMock
+            ) as mock_apifare:
+                mock_apifare.return_value = [
+                    WebSearchResult(title="A", link="https://apifare.example", snippet="sn", page_content="")
+                ]
+                out = await search_web("q", num_results=1)
+
+        self.assertEqual(out[0].link, "https://apifare.example")
+        mock_apifare.assert_awaited()
+
+    async def test_prefers_serply_over_apifare_when_both_keys(self) -> None:
+        """Keep an existing Serply deployment on Serply after apifare is added
+
+        apifare is appended last, so setting its token beside any earlier
+        provider's must not change which provider serves the query. Serply is the
+        provider immediately before it in the registry, so this pins the one
+        adjacency the new entry could have broken.
+        """
+        from kindly_web_search_mcp_server.search import PROVIDERS, search_web
+
+        with patch.dict(os.environ):
+            for provider in PROVIDERS:
+                os.environ.pop(provider.env_var, None)
+            os.environ["SERPLY_API_KEY"] = "serply_test"
+            os.environ["APIFARE_TOKEN"] = "apifare_test"
+
+            with patch(
+                "kindly_web_search_mcp_server.search.search_serply", new_callable=AsyncMock
+            ) as mock_serply, patch(
+                "kindly_web_search_mcp_server.search.search_apifare", new_callable=AsyncMock
+            ) as mock_apifare:
+                mock_serply.return_value = [
+                    WebSearchResult(title="S", link="https://serply.example", snippet="sn", page_content="")
+                ]
+                out = await search_web("q", num_results=1)
+
+        self.assertEqual(out[0].link, "https://serply.example")
+        mock_apifare.assert_not_awaited()
+
     async def test_raises_when_no_provider_configured(self) -> None:
         from kindly_web_search_mcp_server.search import WebSearchProviderError, search_web
 
@@ -167,6 +289,7 @@ class TestSearchRouter(unittest.IsolatedAsyncioTestCase):
         os.environ.pop("SEARXNG_BASE_URL", None)
         os.environ.pop("SOFYA_API_KEY", None)
         os.environ.pop("YDC_API_KEY", None)
+        os.environ.pop("SERPLY_API_KEY", None)
 
         with self.assertRaises(WebSearchProviderError):
             await search_web("q", num_results=1)

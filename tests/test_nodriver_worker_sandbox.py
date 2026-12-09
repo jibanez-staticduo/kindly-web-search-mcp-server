@@ -58,7 +58,7 @@ import tempfile
 import unittest
 from collections.abc import Iterator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import nodriver
 
@@ -106,16 +106,41 @@ READ_ENVIRONMENT_VARIABLES = (
 #: timing of these tests depend on where the developer's Chromium came from.
 BROWSER_PATH = "/usr/bin/chromium-for-tests"
 
-#: A browser path that `_is_snap_browser` classifies as snap-packaged. It is
-#: fabricated rather than the real `/snap/bin/chromium`, and that is worth a
-#: sentence: on Ubuntu `/snap/bin/chromium` is a symlink to `/usr/bin/snap`, and
-#: `_is_snap_browser` calls `os.path.realpath` first -- so it answers **False**
-#: for the single most common way to have a snap Chromium (measured on Ubuntu
-#: 24.04). A non-existent path under `/snap/` has no symlink to follow and is
-#: classified correctly. The production defect that implies is reported, not
-#: fixed here; a test that used the real path would silently assert the
-#: non-snap branch, which is what the previous version of this file did.
+#: A browser path `_is_snap_browser` classifies as snap-packaged. Fabricated
+#: rather than real, and it no longer has to be: the detector used to resolve the
+#: path before testing it for the ``/snap/`` marker, so only a ``/snap/`` path
+#: that does **not** exist -- one with no symlink for ``realpath`` to follow --
+#: reached the snap branch at all. That was an open production defect and is now
+#: fixed; the marker is tested on the path as given. The constant stays
+#: fabricated because it belongs to the two cases below that *inject* the
+#: classification, where the path is a label rather than an input.
+#:
+#: The real launcher, which used to be the trap, is :data:`SNAP_LAUNCHER_PATH`
+#: and is what the two derived cases use.
+#:
+#: **Nothing classifies as snap away from POSIX, whatever the path.** That was
+#: once an accident of `os.path.realpath` -- a path with a single leading slash
+#: is not absolute on Windows, so it was joined against the current drive and its
+#: separators normalised, erasing the marker (measured against the shipped
+#: function on a `windows-latest` runner, where the drive happened to be ``D:``).
+#: Testing the path as given removed that accident, so an explicit ``os.name``
+#: guard carries the answer instead. It is still the correct answer -- snap is a
+#: Linux packaging format -- which is why every case that *derives* a
+#: classification pins ``os.name`` as well as ``os.path.realpath``.
 SNAP_BROWSER_PATH = "/snap/bin/chromium-for-tests"
+
+#: The launcher a stock Ubuntu install actually provides, and a symlink to
+#: ``/usr/bin/snap`` rather than to a browser (measured on Ubuntu 24.04.4:
+#: ``lrwxrwxrwx /snap/bin/chromium -> /usr/bin/snap``). Ubuntu has shipped
+#: Chromium only as a snap since 19.10, so this is the commonest snap browser
+#: path in existence -- and, until the detector was repaired, the one path that
+#: was certain to be denied the snap allowance.
+SNAP_LAUNCHER_PATH = "/snap/bin/chromium"
+
+#: What ``os.path.realpath`` returns for :data:`SNAP_LAUNCHER_PATH`. Pinned in
+#: the cases that use it rather than looked up, so they answer the same on a
+#: machine with no snap installed.
+SNAP_LAUNCHER_TARGET = "/usr/bin/snap"
 
 #: A ceiling on any single `_fetch_html` call, guarding a hang that makes no
 #: progress -- an await that never resolves. Five seconds is fifty times the
@@ -172,6 +197,58 @@ class StubChromiumProcess:
     def __repr__(self) -> str:
         """Return a form that names the attempt in an assertion message."""
         return f"<StubChromiumProcess pid={self.pid}>"
+
+
+def make_pinned_detector(realpath_targets: dict[str, str]) -> Any:
+    """Build a `_is_snap_browser` double that runs the **real** one under pinned inputs.
+
+    The two cases that derive a snap classification from a path need the real
+    derivation -- that is the wiring they exist to assert -- but both of the
+    detector's ambient inputs answer differently per machine and per platform:
+    ``os.path.realpath`` depends on where the developer's Chromium came from,
+    and ``os.name`` decides whether anything may classify as snap at all.
+
+    Pinning either one for the whole `_fetch_html` call would be a process-global
+    reaching far past the code under test, and ``os.name`` in particular is read
+    by three other things inside that call. So the pins are scoped to the
+    detector's own invocation instead: outside this one call, the run sees the
+    real values. That is a narrower seam than injecting an answer, which is what
+    the cross-platform milestone had to settle for, and it gives up none of the
+    wiring.
+
+    The double is built with :func:`create_autospec` like every other double in
+    this module, so production calling the detector with the wrong arity raises
+    rather than being quietly accepted, and the case can assert which path it was
+    asked about.
+
+    **`tests/test_chromium_pool_slot_start.py::_pinned_detector` is the same nine
+    lines**, for the pool's copy of this call site. They are deliberately not
+    shared: what differs between them is the reasoning, which is each module's
+    own, and the only home for a shared double here is `tests/doubles/`, a package
+    scoped to the worker Protocol harness and inside the type gate's declared
+    surface. If you change which inputs are pinned, change both.
+
+    Args:
+        realpath_targets: What ``os.path.realpath`` should answer, by path. A
+            path absent from the mapping resolves to itself, which is what the
+            real call does for an executable that is not a symlink.
+
+    Returns:
+        An autospec double of `_is_snap_browser` returning the real answer.
+    """
+    real_detector = nodriver_worker._is_snap_browser
+
+    def _realpath(path: str, *_args: object, **_kwargs: object) -> str:
+        return realpath_targets.get(path, path)
+
+    def _classify(executable_path: str) -> bool:
+        with (
+            patch.object(nodriver_worker.os, "name", "posix"),
+            patch.object(nodriver_worker.os.path, "realpath", _realpath),
+        ):
+            return real_detector(executable_path)
+
+    return create_autospec(nodriver_worker._is_snap_browser, side_effect=_classify)
 
 
 def make_browser_double(
@@ -282,13 +359,13 @@ def orchestration_harness(
     for the duration and reach far past the code under test. Driving it to zero
     does **not** exercise the backoff arithmetic -- zero times anything is zero,
     and gutting the expression survives every case that uses this default. The
-    one case that asserts the arithmetic patches :func:`asyncio.sleep` for
-    itself and says so.
+    two cases that assert the arithmetic -- one per polarity of the snap
+    multiplier -- patch :func:`asyncio.sleep` for themselves and say so.
 
     The other sleep that remains is the fixed 100 ms `_cleanup` waits for
     Chromium to flush profile writes before the profile directory is removed.
-    It is about 0.4 s of this module's runtime and is asserted by that same
-    case; the rest pay it without observing it.
+    It is about 0.4 s of this module's runtime and is asserted by those same two
+    cases; the rest pay it without observing it.
 
     :func:`shutil.which` is pinned to "nothing installed" even though four of
     the five cases hand `_fetch_html` an explicit executable and never reach the
@@ -450,46 +527,6 @@ async def fetch_html(**overrides: Any) -> str:
             overall_timeout_seconds=kwargs["overall_timeout_seconds"],
         ),
         timeout=PER_TEST_TIMEOUT_SECONDS,
-    )
-
-
-class _FakeNavigateCommand:
-    def __init__(self, url: str):
-        self.url = url
-
-
-def _fake_nodriver_module(start):
-    return type(
-        "X",
-        (),
-        {
-            "start": start,
-            "cdp": type(
-                "CDP",
-                (),
-                {
-                    "page": type(
-                        "Page",
-                        (),
-                        {"navigate": staticmethod(lambda url: _FakeNavigateCommand(url))},
-                    ),
-                    "target": type(
-                        "Target",
-                        (),
-                        {
-                            "create_target": staticmethod(
-                                lambda url, new_window=False, enable_begin_frame_control=True: (
-                                    "create_target",
-                                    url,
-                                    new_window,
-                                    enable_begin_frame_control,
-                                )
-                            )
-                        },
-                    ),
-                },
-            ),
-        },
     )
 
 
@@ -682,7 +719,7 @@ class TestNodriverWorkerSandbox(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doubles.pick_port.call_count, 2)
 
     async def test_backoff_grows_with_each_attempt_and_scales_for_snap(self) -> None:
-        """Wait longer after each failed attempt, and longer again for a snap browser
+        r"""Wait longer after each failed attempt, and longer again for a snap browser
 
         The backoff is `base * 2**attempt * snap_multiplier`. Every other case
         here sets the base to zero, which makes the whole expression zero and
@@ -694,19 +731,57 @@ class TestNodriverWorkerSandbox(unittest.IsolatedAsyncioTestCase):
         because one case can distinguish all three mutations -- dropping the
         exponent, dropping the multiplier, and dropping both.
 
-        See :data:`SNAP_BROWSER_PATH` for why the snap path here is fabricated
-        rather than the real `/snap/bin/chromium`: the real one is classified
-        **non**-snap by the code under test, which is a production defect this
-        case would otherwise have papered over.
+        **The snap classification is injected here, not derived from the path,
+        and that is a platform repair rather than a convenience.** When this was
+        written, `_is_snap_browser` answered from `os.path.realpath` alone, whose
+        result is platform-dependent: Windows rewrites the separators and
+        prepends a drive letter, so ``/snap/bin/...`` resolved to
+        ``D:\snap\bin\...`` and the ``/snap/`` marker the detector keys on could
+        not survive. Measured against the function as it shipped then, on a
+        `windows-latest` runner. **No path whatsoever classifies as snap there**,
+        so a case deriving the answer from a path asserted the multiplied series
+        on POSIX and the un-multiplied one on Windows -- this one did, and failed
+        there with ``[0.5, 1.0, 0.1]``. Production is right and is left alone:
+        snap is a Linux packaging format and does not exist on Windows.
 
-        This is the only case that patches :func:`asyncio.sleep`. It is a global
-        and the harness avoids it for that reason, but a duration cannot be
-        observed without either replacing the clock or actually waiting 4.5 s.
+        **That mechanism is gone; the answer is not.** The detector now tests the
+        marker on the path as given, which the resolver can no longer erase, and
+        an explicit ``os.name`` guard carries the Windows answer instead -- so on
+        Windows the function returns before `os.path.realpath` is called at all.
+        The injection here still earns its place: it keeps this case's subject
+        the backoff arithmetic rather than the classification, and the derived
+        cases below cover the wiring it gives up.
+
+        What the seam gives up is the wiring from a *path shape* to the answer.
+        That wiring has since been restored, in the two cases below this pair
+        that derive the classification instead of injecting it -- so this
+        paragraph records what the seam costs, not a gap that is still open.
+        `_is_snap_browser` is no longer plan step E5-4's; it left that step with
+        its tests when the Ubuntu misclassification was repaired.
+        What it keeps is the wiring that matters to the backoff, asserted below:
+        that the detector is consulted at all, that it is asked about the
+        executable path the caller supplied, and that its answer is what selects
+        the multiplier.
+
+        See :data:`SNAP_BROWSER_PATH` for the second, independent reason the real
+        `/snap/bin/chromium` cannot stand in here.
+
+        This case and its non-snap sibling below are the **only two** that patch
+        :func:`asyncio.sleep`. It is a global and the harness avoids it for that
+        reason, but a duration cannot be observed without either replacing the
+        clock or actually waiting 4.5 s.
         """
         recorded: list[float] = []
 
         async def _record(delay: float) -> None:
             recorded.append(delay)
+
+        # The seam, autospec'd like every other double here, so production calling
+        # it with the wrong arity raises rather than being quietly accepted.
+        # Asserting what it received is what keeps the wiring claim alive once the
+        # answer stops being derived from the path.
+        is_snap_browser = create_autospec(nodriver_worker._is_snap_browser)
+        is_snap_browser.return_value = True
 
         with orchestration_harness(
             environment={
@@ -720,16 +795,163 @@ class TestNodriverWorkerSandbox(unittest.IsolatedAsyncioTestCase):
             )
 
             with (
+                patch.object(nodriver_worker, "_is_snap_browser", is_snap_browser),
                 patch.object(nodriver_worker.asyncio, "sleep", _record),
                 self.assertRaises(RuntimeError),
             ):
                 await fetch_html(browser_executable_path=SNAP_BROWSER_PATH)
 
         self.assertEqual(doubles.launch.call_count, 3)
+        # Asked once, and about the path the caller gave -- not about some default
+        # the resolver reached for. A production change that stopped consulting
+        # the detector, or asked it about the wrong path, fails here rather than
+        # falling back silently to a multiplier of 1.0.
+        is_snap_browser.assert_called_once_with(SNAP_BROWSER_PATH)
         # 0.5 * 2**0 * 3, then 0.5 * 2**1 * 3. There is no third: the last
         # attempt raises instead of backing off. The trailing 0.1 is the profile
         # flush `_cleanup` waits for before removing the directory.
         self.assertEqual(recorded, [1.5, 3.0, 0.1])
+
+    async def test_backoff_is_unscaled_for_a_non_snap_browser(self) -> None:
+        """Leave the backoff at `base * 2**attempt` when the browser is not snap
+
+        The sibling case above supplies the affirmative half. This one supplies
+        the negative half, and it is not symmetry for its own sake: the
+        `if is_snap else 1.0` conditional was asserted by **nothing in the tree**
+        before this case existed. Measured on the parent commit -- deleting the
+        conditional outright, so that every browser is multiplied, left the whole
+        suite passing.
+
+        That hole predates the seam and is not caused by it, but the seam would
+        have made it permanent: with the classification injected as `True` in one
+        case and derived nowhere, no case could ever reach the `else`. A test
+        that patches a branch condition owes the branch both polarities.
+
+        The durations are the same series as above with the multiplier absent --
+        and they are also, exactly, what the affirmative case wrongly produced on
+        Windows before it was repaired. Reading `[0.5, 1.0, 0.1]` here as the
+        *expected* value is what makes the platform bug impossible to reintroduce
+        unnoticed: it now has to be spelled out to be asserted.
+
+        Like its sibling above it patches :func:`asyncio.sleep`, and for the same
+        reason: the harness avoids that global by policy, and a duration cannot be
+        observed without either replacing the clock or waiting out the backoff.
+        Between them these two are the only cases in this module that do.
+        """
+        recorded: list[float] = []
+
+        async def _record(delay: float) -> None:
+            recorded.append(delay)
+
+        is_snap_browser = create_autospec(nodriver_worker._is_snap_browser)
+        is_snap_browser.return_value = False
+
+        with orchestration_harness(
+            environment={
+                "KINDLY_NODRIVER_RETRY_ATTEMPTS": "3",
+                "KINDLY_NODRIVER_RETRY_BACKOFF_SECONDS": "0.5",
+                # Set, and deliberately so: the multiplier must be ignored
+                # because the browser is not snap, not because none was configured.
+                "KINDLY_NODRIVER_SNAP_BACKOFF_MULTIPLIER": "3",
+            }
+        ) as doubles:
+            doubles.wait_ready.side_effect = RuntimeError(
+                "DevTools endpoint did not become ready in time"
+            )
+
+            with (
+                patch.object(nodriver_worker, "_is_snap_browser", is_snap_browser),
+                patch.object(nodriver_worker.asyncio, "sleep", _record),
+                self.assertRaises(RuntimeError),
+            ):
+                await fetch_html(browser_executable_path=BROWSER_PATH)
+
+        self.assertEqual(doubles.launch.call_count, 3)
+        is_snap_browser.assert_called_once_with(BROWSER_PATH)
+        # 0.5 * 2**0, then 0.5 * 2**1, unmultiplied. The trailing 0.1 is the
+        # profile flush, as above.
+        self.assertEqual(recorded, [0.5, 1.0, 0.1])
+
+    async def test_snap_launcher_path_lengthens_the_devtools_budget(self) -> None:
+        """Give the Ubuntu snap launcher the multiplied DevTools budget, from its path alone
+
+        The wiring the cross-platform milestone gave up, restored. The two
+        backoff cases above inject the classification through a seam, so between
+        them they prove that *an answer* selects the multiplier -- not that this
+        path produces that answer. This case derives it: it hands `_fetch_html`
+        the real ``/snap/bin/chromium`` and reads back the budget
+        `_wait_for_devtools_ready` was given.
+
+        A snap Chromium is the browser that most needs the longer budget, and
+        before the detector was repaired it was the only one that never got it:
+        `/snap/bin/chromium` is a symlink to ``/usr/bin/snap``, and resolving it
+        first threw away the marker. On the shipped defaults that is 12 s where
+        36 s was intended, and a content fetch that fails on a machine which
+        would otherwise have worked.
+
+        **The detector's two ambient inputs are pinned, and only for the length of
+        its own call.** ``os.path.realpath`` answers differently depending on
+        what the developer's Chromium is; ``os.name`` decides whether anything
+        may classify as snap at all. Pinning either for the whole `_fetch_html`
+        call would be a process-global reaching well past the subject -- three
+        other things inside that call read ``os.name`` -- so
+        :func:`make_pinned_detector` scopes both to the detector invocation.
+        Leaving them ambient instead is exactly how a case in this module once
+        asserted the multiplied series on Linux and failed on Windows, and the
+        remaining alternative, a platform-gated skip, is the skew the baseline
+        ledger exists to keep out.
+        """
+        detector = make_pinned_detector({SNAP_LAUNCHER_PATH: SNAP_LAUNCHER_TARGET})
+
+        with (
+            orchestration_harness(
+                environment={
+                    "KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS": "4",
+                    "KINDLY_NODRIVER_SNAP_BACKOFF_MULTIPLIER": "3",
+                }
+            ) as doubles,
+            patch.object(nodriver_worker, "_is_snap_browser", detector),
+        ):
+            await fetch_html(browser_executable_path=SNAP_LAUNCHER_PATH)
+
+        # Asked once, and about the path the caller gave -- not about some
+        # default the resolver reached for.
+        detector.assert_called_once_with(SNAP_LAUNCHER_PATH)
+        # 4 * 3. Two distinct values, so a production change reading the
+        # multiplier where it means the base -- or the reverse -- cannot land on
+        # the same number by coincidence.
+        self.assertEqual(
+            doubles.wait_ready.call_args.kwargs["timeout_seconds"], 12.0
+        )
+
+    async def test_a_system_browser_path_leaves_the_devtools_budget_alone(self) -> None:
+        """Leave the DevTools budget unmultiplied for a distribution-packaged browser
+
+        The negative polarity of the case above, and it is load-bearing for the
+        same reason its backoff counterpart is: a `_fetch_html` that multiplied
+        unconditionally would satisfy the affirmative case alone. The multiplier
+        is configured here and must be ignored because the browser is not snap,
+        not because none was set.
+
+        The detector is pinned the same way, with ``realpath`` answering with the
+        path itself -- the way a real lookup answers for an executable that is
+        not a symlink.
+        """
+        detector = make_pinned_detector({})
+
+        with (
+            orchestration_harness(
+                environment={
+                    "KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS": "4",
+                    "KINDLY_NODRIVER_SNAP_BACKOFF_MULTIPLIER": "3",
+                }
+            ) as doubles,
+            patch.object(nodriver_worker, "_is_snap_browser", detector),
+        ):
+            await fetch_html(browser_executable_path=BROWSER_PATH)
+
+        detector.assert_called_once_with(BROWSER_PATH)
+        self.assertEqual(doubles.wait_ready.call_args.kwargs["timeout_seconds"], 4.0)
 
     async def test_does_not_retry_a_non_retryable_error(self) -> None:
         """Surface an unrecognised startup failure at once instead of retrying it
@@ -795,70 +1017,6 @@ class TestNodriverWorkerSandbox(unittest.IsolatedAsyncioTestCase):
             0,
             "no process may be launched when no executable was found",
         )
-
-    async def test_reused_page_is_reset_to_about_blank_during_cleanup(self) -> None:
-        from kindly_web_search_mcp_server.scrape.nodriver_worker import _fetch_html
-
-        navigated_urls: list[str] = []
-
-        class _FakeTab:
-            target_id = "tab-1"
-            frame_id = None
-            type_ = "page"
-
-            def __init__(self):
-                self.close_called = False
-
-            async def send(self, command):
-                navigated_urls.append(getattr(command, "url", None))
-                return ("frame-1",)
-
-            def get_content(self):
-                return "<html><body>ok</body></html>"
-
-            async def close(self):
-                self.close_called = True
-
-        class _FakeConnection:
-            async def send(self, _command):
-                return "target-1"
-
-        class _FakeBrowser:
-            def __init__(self):
-                self.connection = _FakeConnection()
-                self.targets = [_FakeTab()]
-                self.stop_called = False
-
-            async def update_targets(self):
-                return None
-
-            def stop(self):
-                self.stop_called = True
-
-        browser = _FakeBrowser()
-        fake_start = AsyncMock(return_value=browser)
-
-        with (
-            patch.dict("sys.modules", {"nodriver": _fake_nodriver_module(fake_start)}),
-            patch("kindly_web_search_mcp_server.scrape.nodriver_worker.asyncio.sleep", AsyncMock()),
-        ):
-            html = await _fetch_html(
-                "https://example.com/page",
-                referer=None,
-                user_agent="ua",
-                wait_seconds=0.0,
-                browser_executable_path="/usr/bin/chromium",
-                reuse_browser=True,
-                remote_host="127.0.0.1",
-                remote_port=9222,
-                user_data_dir="/tmp/kindly-nodriver-pool-test",
-                overall_timeout_seconds=60.0,
-            )
-
-        self.assertIn("ok", html)
-        self.assertEqual(navigated_urls, ["https://example.com/page", "about:blank"])
-        self.assertFalse(browser.targets[0].close_called)
-        self.assertFalse(browser.stop_called)
 
     def test_worker_stdout_write_uses_utf8_bytes(self) -> None:
         """

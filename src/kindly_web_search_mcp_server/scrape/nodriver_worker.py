@@ -6,7 +6,6 @@ import contextlib
 import importlib
 import importlib.util
 import io
-import json
 import os
 import platform
 import re
@@ -19,11 +18,18 @@ import tempfile
 import time
 from typing import TextIO
 
-# The only package import in this module. This worker is otherwise stdlib-only
+# The first of two package imports in this module. This worker is otherwise stdlib-only
 # because it runs as a `python -m` subprocess, but `utils.diagnostics` is itself
 # stdlib-only behind empty package `__init__` files, so the import is free. Sharing
-# the redaction keeps one definition of what a credential looks like.
-from ..utils.diagnostics import redact_url_credentials
+# the redaction keeps one definition of what a credential looks like -- and, since
+# E6-2, one definition of the frame format and one of the line ceiling as well.
+# The ceiling used to be a private constant here kept in step with that module's
+# by a comment, and the two had already diverged: only the shared one survives a
+# payload that will not serialize.
+from ..utils.diagnostics import apply_line_limit, encode_frame, redact_url_credentials
+
+# The second package import, free for the same reason: stdlib-only.
+from .parent_death import _die_with_parent_from_env, _wrap_command
 
 
 class _NullTextIO(io.TextIOBase):
@@ -116,7 +122,6 @@ _DIAG_ENABLED = False
 _DIAG_REQUEST_ID = "unknown"
 _DIAG_STREAM: TextIO | None = None
 _DIAG_STARTED = 0.0
-_DIAG_LINE_LIMIT = 8000  # Keep in sync with utils.diagnostics.MAX_LINE_CHARS
 
 
 def _diagnostics_enabled() -> bool:
@@ -137,18 +142,9 @@ def _emit_diag(stage: str, msg: str, data: dict[str, object] | None = None) -> N
             "elapsed_ms": elapsed_ms,
             "data": data or {},
         }
-        payload = json.dumps(entry, ensure_ascii=True, separators=(",", ":"))
-        if len(payload) > _DIAG_LINE_LIMIT:
-            entry = {
-                "request_id": _DIAG_REQUEST_ID,
-                "stage": stage,
-                "msg": msg,
-                "elapsed_ms": elapsed_ms,
-                "line_truncated": True,
-                "data": {"note": "diagnostic payload truncated", "original_len": len(payload)},
-            }
-            payload = json.dumps(entry, ensure_ascii=True, separators=(",", ":"))
-        _safe_write_text(stream, f"KINDLY_DIAG {payload}")
+        # One ceiling and one encoder, shared with the parent. `_safe_write_text`
+        # supplies the terminator, so the encoder must not.
+        _safe_write_text(stream, encode_frame(apply_line_limit(entry)))
     except Exception:
         return
 
@@ -352,11 +348,38 @@ def _is_retryable_browser_connect_error(exc: BaseException) -> bool:
 
 
 def _is_snap_browser(executable_path: str) -> bool:
+    """Report whether a browser executable is snap-packaged.
+
+    A snap-packaged Chromium is markedly slower to open its DevTools endpoint
+    than a distribution-packaged one, so a caller that gets ``True`` here
+    multiplies the time it allows. The two callers do not allow the same
+    things: `_fetch_html` multiplies the DevTools-ready timeout **and** its
+    retry backoff, while :meth:`chromium_pool.ChromiumSlot._start` multiplies
+    the timeout only -- it has no retry loop to slow down. The marker ``/snap/``
+    is matched anywhere in the path, on the path as supplied and then on its
+    resolved form; the reasoning for the ordering, for the POSIX guard, and for
+    matching a substring rather than a prefix is recorded in
+    ``.system_design/TEST_SUITE.md`` §3.1.
+
+    Args:
+        executable_path: The browser executable path, as the caller supplied it
+            or as the executable resolver produced it.
+
+    Returns:
+        ``True`` when the path identifies a snap-packaged browser.
+    """
+    # No snap runtime exists off POSIX, so no path there may classify as one.
+    if os.name != "posix":
+        return False
+    # Before resolving, because the launcher symlink is what destroys the marker.
+    if "/snap/" in executable_path:
+        return True
+    # After, because an ordinary path can be a snap package underneath.
     try:
         resolved = os.path.realpath(executable_path)
     except Exception:
-        resolved = executable_path
-    return resolved.startswith("/snap/") or "/snap/" in resolved
+        return False
+    return "/snap/" in resolved
 
 
 _UA_TEMPLATE = (
@@ -576,8 +599,8 @@ async def _launch_chromium(
 ) -> asyncio.subprocess.Process:
     # Discard Chromium stdout/stderr to avoid deadlocks on filled pipes.
     return await asyncio.create_subprocess_exec(
-        executable_path,
-        *args,
+        # On Linux the kernel then kills the browser if this process dies first.
+        *_wrap_command([executable_path, *args]),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
@@ -800,9 +823,12 @@ async def _fetch_html(
             return page_targets[0]
 
         try:
-            target_id = await browser.connection.send(
+            # `browser.send` (never `browser.connection`, which nodriver leaves
+            # None) and `new_window=True` (no tabs means no window to put one in)
+            # -- see `.system_design/SYSTEM_DESIGN.md` §1.2 and issue #96.
+            target_id = await browser.send(
                 cdp.target.create_target(
-                    "about:blank", new_window=False, enable_begin_frame_control=True
+                    "about:blank", new_window=True, enable_begin_frame_control=True
                 )
             )
         except Exception as exc:
@@ -950,25 +976,14 @@ async def _fetch_html(
     async def _cleanup(stop_browser: bool) -> None:
         nonlocal chrome_proc, browser
         try:
-            if reuse_requested and page is not None:
-                # Keep the pooled target alive, but reset it to a quiet page so the
-                # previously scraped site cannot keep burning CPU between requests.
-                with contextlib.suppress(Exception):
-                    await _navigate_tab(page, "about:blank")
-                    await asyncio.sleep(0.05)
-
-            # When reusing a pooled browser, keep the page target alive for the next
-            # request. Closing the reused page leaves the slot with no page target and
-            # later create_target() calls can fail intermittently under repeated use.
-            if not reuse_requested:
-                for maybe_page in (page, ref_page):
-                    if maybe_page is None:
-                        continue
-                    closer = getattr(maybe_page, "close", None)
-                    if callable(closer):
-                        maybe = closer()
-                        if asyncio.iscoroutine(maybe):
-                            await maybe
+            for maybe_page in (page, ref_page):
+                if maybe_page is None:
+                    continue
+                closer = getattr(maybe_page, "close", None)
+                if callable(closer):
+                    maybe = closer()
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
 
             if browser is not None and stop_browser:
                 stopper = getattr(browser, "stop", None)
@@ -1262,6 +1277,9 @@ async def _main_async(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    # First, before anything can hang: a worker whose server died answers to nobody.
+    _die_with_parent_from_env()
+
     parser = argparse.ArgumentParser(description="Fetch rendered HTML via headless nodriver.")
     parser.add_argument("--url", required=True)
     parser.add_argument("--referer", required=False, default=None)

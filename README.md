@@ -72,7 +72,7 @@ We built Kindly Web Search because we needed our AI assistants to work the way *
 
 ✅ **Passes all useful content to the LLM immediately** - no need for a second scraping call
 
-✅ **Supports multiple search providers** (Serper, SerpBase, Tavily, SearXNG, Sofya, and You.com) with intelligent fallback
+✅ **Supports multiple search providers** (Serper, SerpBase, Tavily, SearXNG, Sofya, You.com, and Serply) with intelligent fallback
 
 Now, when Claude Code or Codex searches for that GPU batch error, it gets the question *and* the answers. The code snippets. The "this fixed it for me" comments. Everything it needs to help you solve the problem - **in one call**.
 
@@ -112,7 +112,7 @@ When extracting page content (`get_content` or `web_search` results), Kindly rou
 
 All `httpx`-based handlers read standard proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) and support both HTTP and SOCKS proxy URLs via the `socksio` dependency. The universal HTML loader uses Chromium's `--proxy-server` flag via `KINDLY_CHROME_PROXY`, which supports SOCKS5 and other schemes natively.
 
-Search uses **Serper** (primary, if configured), **SerpBase**, **Tavily**, **SearXNG**, **Sofya**, or **You.com**, and page extraction uses a local Chromium-based browser via `nodriver`.
+Search uses **Serper** (primary, if configured), **SerpBase**, **Tavily**, **SearXNG**, **Sofya**, **You.com**, or **Serply**, and page extraction uses a local Chromium-based browser via `nodriver`.
 
 #### Markdown fast paths (skip the browser for doc sites)
 
@@ -127,7 +127,7 @@ Both probes validate the response (`text/markdown`, ≥1 KB, non-empty after san
 
 ## Requirements
 
-- A search provider (priority order): `SERPER_API_KEY` (recommended) → `SERPBASE_API_KEY` (SerpBase, Google results) → `TAVILY_API_KEY` → `SEARXNG_BASE_URL` (self-hosted SearXNG) → `SOFYA_API_KEY` → `YDC_API_KEY` (You.com)
+- A search provider (priority order): `SERPER_API_KEY` (recommended) → `SERPBASE_API_KEY` (SerpBase, Google results) → `TAVILY_API_KEY` → `SEARXNG_BASE_URL` (self-hosted SearXNG) → `SOFYA_API_KEY` → `YDC_API_KEY` (You.com) → `SERPLY_API_KEY` (Serply) → `APIFARE_TOKEN` (apifare, prepaid balance)
 - A Chromium-based browser installed on the same machine running the MCP client (Chrome/Chromium/Edge/Brave)
   - Without a browser: specialized sources (StackExchange, GitHub Issues/Discussions, Wikipedia, arXiv) still work well, but universal HTML `page_content` extraction may fail for other sites.
 - Highly recommended: `GITHUB_TOKEN` (renders GitHub Issues in a much more LLM-friendly format: question + answers/comments + reactions/metadata; fewer rate limits)
@@ -197,7 +197,7 @@ Other Linux distros: install `chromium` (or `chromium-browser`) via your package
 
 ### 3) Set your search API key (required)
 
-Set **one** of these. Provider selection order is: Serper → SerpBase → Tavily → SearXNG → Sofya → You.com.
+Set **one** of these. Provider selection order is: Serper → SerpBase → Tavily → SearXNG → Sofya → You.com → Serply.
 
 macOS / Linux:
 
@@ -207,6 +207,10 @@ export SERPER_API_KEY="..."
 export TAVILY_API_KEY="..."
 # or (You.com, key at https://you.com/platform/api-keys):
 export YDC_API_KEY="..."
+# or (Serply, key at https://serply.io):
+export SERPLY_API_KEY="..."
+# or
+export APIFARE_TOKEN="..."
 # or (self-hosted SearXNG):
 export SEARXNG_BASE_URL="https://searx.example.org"
 ```
@@ -219,6 +223,10 @@ $env:SERPER_API_KEY="..."
 $env:TAVILY_API_KEY="..."
 # or (You.com, key at https://you.com/platform/api-keys):
 $env:YDC_API_KEY="..."
+# or (Serply, key at https://serply.io):
+$env:SERPLY_API_KEY="..."
+# or
+$env:APIFARE_TOKEN="..."
 # or (self-hosted SearXNG):
 $env:SEARXNG_BASE_URL="https://searx.example.org"
 ```
@@ -261,7 +269,7 @@ Make sure your API keys are set in the same shell/OS environment that launches t
 
 ### Codex
 
-Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, or `YDC_API_KEY`.
+Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY`, or `APIFARE_TOKEN`.
 
 CLI (no file editing) — add a local stdio MCP server:
 
@@ -328,13 +336,13 @@ args = [
   "start-mcp-server",
 ]
 # Forward variables from your shell/OS environment:
-env_vars = ["SERPER_API_KEY", "SERPBASE_API_KEY", "TAVILY_API_KEY", "SEARXNG_BASE_URL", "SOFYA_API_KEY", "YDC_API_KEY", "GITHUB_TOKEN", "KINDLY_BROWSER_EXECUTABLE_PATH"]
+env_vars = ["SERPER_API_KEY", "SERPBASE_API_KEY", "TAVILY_API_KEY", "SEARXNG_BASE_URL", "SOFYA_API_KEY", "YDC_API_KEY", "SERPLY_API_KEY", "APIFARE_TOKEN", "GITHUB_TOKEN", "KINDLY_BROWSER_EXECUTABLE_PATH"]
 startup_timeout_sec = 120.0
 ```
 
 ### Claude Code
 
-Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, or `YDC_API_KEY`.
+Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY`, or `APIFARE_TOKEN`.
 
 CLI (no file editing) — add a local stdio MCP server:
 
@@ -432,7 +440,7 @@ Create/edit `.mcp.json` (project scope; recommended for teams):
 
 ### Gemini CLI
 
-Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, or `YDC_API_KEY`.
+Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY`, or `APIFARE_TOKEN`.
 Edit `~/.gemini/settings.json` (or `.gemini/settings.json` in a project):
 
 ```json
@@ -461,7 +469,7 @@ Edit `~/.gemini/settings.json` (or `.gemini/settings.json` in a project):
 
 ### OpenClaw
 
-Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, or `YDC_API_KEY`.
+Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY`, or `APIFARE_TOKEN`.
 If `mcporter` is not installed yet: `npm i -g mcporter`.
 mcporter docs: <https://github.com/steipete/mcporter/blob/main/docs/config.md>
 
@@ -523,7 +531,7 @@ openclaw gateway restart
 
 ### Antigravity (Google IDE)
 
-Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, or `YDC_API_KEY`.
+Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY`, or `APIFARE_TOKEN`.
 
 In Antigravity, open the MCP store, then:
 
@@ -555,13 +563,13 @@ Paste this into your `mcpServers` object (don’t overwrite other servers):
 ```
 
 If Antigravity can’t find `uvx`, replace `"uvx"` with the absolute path (`which uvx` on macOS/Linux, `where uvx` on Windows).
-Make sure at least one of `SERPER_API_KEY` / `SERPBASE_API_KEY` / `TAVILY_API_KEY` / `SEARXNG_BASE_URL` / `SOFYA_API_KEY` / `YDC_API_KEY` is non-empty.
+Make sure at least one of `SERPER_API_KEY` / `SERPBASE_API_KEY` / `TAVILY_API_KEY` / `SEARXNG_BASE_URL` / `SOFYA_API_KEY` / `YDC_API_KEY` / `SERPLY_API_KEY` / `APIFARE_TOKEN` is non-empty.
 If the first start is slow, run the `uvx` command from Quickstart once in a terminal to prebuild the environment, then click **Refresh**.
 Don’t commit/share `mcp_config.json` if it contains API keys.
 
 ### Cursor
 
-Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, or `YDC_API_KEY`.
+Set one of `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY`, or `APIFARE_TOKEN`.
 Startup timeout: Cursor does not currently expose a per-server startup timeout setting. If the first run is slow, run the `uvx` command from Quickstart once in a terminal to prebuild the tool environment, then restart Cursor.
 Create `.cursor/mcp.json`:
 
@@ -728,9 +736,47 @@ Whether you can run the MCP server on a different PC depends on your MCP client:
 - **Stdio / command-based clients** (config uses `command` + `args` to spawn the server): the server must run on the same machine (or at least somewhere the client can run the command). You can still use Docker, but locally (the client launches `docker run ...`).
 - **HTTP-capable clients** (can connect to a server URL): you can run Kindly remotely in Docker using **Streamable HTTP**.
 
+### Prebuilt image (GHCR)
+
+Pull the image instead of building it. It is published for Intel/AMD
+(`linux/amd64`) and ARM (`linux/arm64`) — so it runs on ordinary servers and PCs,
+on an Apple Silicon Mac, and on ARM cloud instances:
+
+```bash
+# Newest build of the default branch:
+docker pull ghcr.io/shelpuk-ai-technology-consulting/kindly-web-search-mcp-server:latest
+
+# Or one build that never changes, using its digest from the package page:
+docker pull ghcr.io/shelpuk-ai-technology-consulting/kindly-web-search-mcp-server@sha256:<digest>
+```
+
+> **If `docker pull` says `denied` or `unauthorized`**, the package is still
+> private. GitHub creates a new container package as private even under a public
+> repository — a package inherits the repository's permissions but not its
+> visibility, and there is no API for it. A maintainer has to open the package's
+> **Package settings** once and set visibility to Public.
+
+Two tags track the newest build of the default branch and therefore **move**:
+`latest`, and the package version the image contains (the `version` in
+`pyproject.toml`). Pin the `@sha256:` digest when you need a build that never
+changes.
+
+Run it the same way as a locally built image — just use the full name:
+
+```bash
+docker run --rm -p 8000:8000 \
+  -e SERPER_API_KEY="..." \
+  -e GITHUB_TOKEN="..." \
+  ghcr.io/shelpuk-ai-technology-consulting/kindly-web-search-mcp-server \
+  --http --host 0.0.0.0 --port 8000
+```
+
+See the section below for the other environment variables and the allowlist
+caveats — they apply identically to the prebuilt image.
+
 ### Docker (Streamable HTTP)
 
-Build the image:
+Or build the image yourself:
 
 ```bash
 docker build -t kindly-web-search-mcp-server .
@@ -759,7 +805,7 @@ docker run --rm -p 8000:8000 \
 ```
 
 - MCP endpoint: `http://<server-host>:8000/mcp`
-- Make sure at least one of `SERPER_API_KEY` / `SERPBASE_API_KEY` / `TAVILY_API_KEY` / `SEARXNG_BASE_URL` / `SOFYA_API_KEY` / `YDC_API_KEY` is set.
+- Make sure at least one of `SERPER_API_KEY` / `SERPBASE_API_KEY` / `TAVILY_API_KEY` / `SEARXNG_BASE_URL` / `SOFYA_API_KEY` / `YDC_API_KEY` / `SERPLY_API_KEY` / `APIFARE_TOKEN` is set.
 - `page_content` extraction runs on the server machine/container (this Docker image includes Chromium).
 - Remote HTTP is typically **unauthenticated** and **unencrypted** by default; don’t expose this port publicly. Use VPN/firewall rules or a reverse proxy with TLS + auth.
 - Don’t bake API keys into the image; pass them via env vars at runtime.
@@ -833,6 +879,11 @@ docker compose up -d
 ```
 
 Container will be built at the first run. To rebuild it, append `--build` to the command above.
+To use the prebuilt image instead of building, replace the `build:` and `context:` lines with:
+
+```yaml
+    image: ghcr.io/shelpuk-ai-technology-consulting/kindly-web-search-mcp-server:latest
+```
 
 > **Warning:** `ports: - "8000:8000"` publishes the server on **all** host interfaces. As with
 > `docker run` above, remote HTTP here is **unauthenticated** and **unencrypted** — don’t expose
@@ -853,24 +904,26 @@ Container will be built at the first run. To rebuild it, append `--build` to the
   - Env vars:
     - `KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS`: total time budget per `web_search` / `get_content` call (search + extraction). Default: `120`.
     - `KINDLY_TOOL_TOTAL_TIMEOUT_MAX_SECONDS`: caps the above value (safety). Default: `600`.
-    - `KINDLY_WEB_SEARCH_MAX_CONCURRENCY`: max parallel content fetches. Default: `3` (when unset or invalid), clamped to `1..10`.
+    - `KINDLY_WEB_SEARCH_MAX_CONCURRENCY`: max parallel content fetches. Default: `3` (when unset or invalid); clamped 1..10.
   - Recommended starting point (PowerShell):
     - `$env:KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS="180"`
     - `$env:KINDLY_TOOL_TOTAL_TIMEOUT_MAX_SECONDS="600"`
     - Optional (reduces parallel browser work): `$env:KINDLY_WEB_SEARCH_MAX_CONCURRENCY="1"`
 - Browser reuse is on by default for universal HTML loading. Note: pooled Chromium shares state across requests (cookies, local storage, cache, and user-agent from the first request handled by each slot).
   - `KINDLY_NODRIVER_REUSE_BROWSER=0` disables reuse (fresh Chromium per request).
-    - `KINDLY_NODRIVER_BROWSER_POOL_SIZE=10` controls the maximum number of Chromium instances kept warm.
-    - `KINDLY_NODRIVER_IDLE_TTL_SECONDS=1800` closes a pooled Chromium slot after 30 minutes without use; the next request starts it again. Set `0` to keep pooled browsers alive indefinitely.
-    - `KINDLY_NODRIVER_ACQUIRE_TIMEOUT_SECONDS=30` controls how long to wait for a pooled slot before falling back to per-request Chromium.
+  - `KINDLY_NODRIVER_BROWSER_POOL_SIZE=2` controls how many Chromium instances are kept warm.
+  - `KINDLY_NODRIVER_ACQUIRE_TIMEOUT_SECONDS=30` controls how long to wait for a pooled slot before falling back to per-request Chromium.
+  - `KINDLY_NODRIVER_BROWSER_IDLE_TIMEOUT_SECONDS=600` closes a pooled Chromium once it has sat unused that many seconds, so an idle server stops holding a browser's memory. The next request launches a fresh one, from a fresh profile, and pays a cold start (diagnostics emit `pool.slot_idle_closed`). With a pool larger than one, the most recently used running browser is handed out first, so light traffic keeps one browser warm and lets the rest close. Unset, the default, never closes a browser for being idle, and slots are handed out in turn as before. `KINDLY_NODRIVER_IDLE_TTL_SECONDS` is still read as a fallback name when this variable is unset or empty (`0` means off), so deployments configured with the older name keep their timeout.
   - Optional: `KINDLY_NODRIVER_PORT_RANGE=45000-45100` restricts remote debugging ports.
   - Pooled slots are health-checked before use and auto-restarted if the DevTools endpoint is stale (diagnostics emit `pool.slot_probe` and `pool.slot_restart`).
   - If pool acquisition times out or fails, the server falls back to per-request Chromium and emits a `pool.acquire_timeout`/`pool.slot_error` diagnostic when diagnostics are enabled.
+  - A request that times out or is cancelled has its browser killed mid-page, so that slot is recycled rather than reused: the request still fails with its own timeout, and the *next* request gets a freshly launched Chromium (diagnostics emit `pool.slot_recycled`). Repeated `pool.slot_recycled` records mean reuse is paying a cold start per request — raise `KINDLY_TOOL_TOTAL_TIMEOUT_SECONDS` or `KINDLY_HTML_TOTAL_TIMEOUT_SECONDS` rather than the pool settings.
+  - A server that is stopped does not leave its browsers behind. On Linux and macOS, `SIGTERM`, `SIGHUP` and `SIGINT` (`kill`, a closed terminal, Ctrl-C, `docker stop`) make it close its pooled Chromium and remove the profile directory first; it then ends by that signal (exit status `128 + signal` when it is PID 1 of a container). On Linux the kernel also kills a browser whose server, or worker, died without the chance to close it (`kill -9`, the out-of-memory killer). Known limits: on macOS and Windows a hard kill still leaves the browser running, and so does one of a snap-packaged Chromium on Linux. A leftover browser has `--user-data-dir=…/kindly-nodriver-…` on its command line.
 - Need deeper debugging? Enable diagnostics:
   - Set `KINDLY_DIAGNOSTICS=1` to emit JSON-line diagnostics to stderr and include `diagnostics` in tool responses.
   - `get_content` returns top-level `diagnostics`; `web_search` attaches `diagnostics` per result.
 - `OSError: [Errno 39] Directory not empty: '/tmp/kindly-nodriver-.../Default'`: update to the latest server revision (uv may cache tool envs; `uv cache clean` can help).
-- “web_search fails: no provider key”: set `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, or `YDC_API_KEY`.
+- “web_search fails: no provider key”: set `SERPER_API_KEY`, `SERPBASE_API_KEY`, `TAVILY_API_KEY`, `SEARXNG_BASE_URL`, `SOFYA_API_KEY`, `YDC_API_KEY`, `SERPLY_API_KEY`, or `APIFARE_TOKEN`.
 
 ## Security
 

@@ -95,10 +95,10 @@ EXPECTED_PATHS: dict[str, list[str]] = {
 }
 
 # The modules section 10.4 classifies as having no hermetic seam, in the order
-# the document lists them. ``worker_runner.py`` does not exist yet -- it is the
-# process-management module a later step extracts from ``universal_html.py`` --
-# and coverage.py tolerates an ``omit`` pattern that matches nothing, so the list
-# ships as designed.
+# the document lists them. All three now exist: ``worker_runner.py`` was listed
+# here before its extraction landed, on the strength of coverage.py tolerating an
+# ``omit`` pattern that matches nothing, and the extraction has since supplied
+# it.
 EXPECTED_OMIT: list[str] = [
     "*/scrape/nodriver_worker.py",
     "*/scrape/chromium_pool.py",
@@ -215,9 +215,18 @@ INHERITED_COVERAGE_STARTUP_VARIABLES = (
 PROBE_MODULE = f"{PACKAGE}.utils.logging"
 PROBE_REPORT_PATH = f"src/{PACKAGE}/utils/logging.py"
 
-# The module with no test file anywhere -- 213 statements, and the concrete gap
-# that made control 1 necessary. It is the observable for both the whole-package
-# claim and the exemption claim.
+# The module that made control 1 necessary -- 213 statements, and the observable
+# for both the whole-package claim and the exemption claim.
+#
+# It was chosen when nothing in the suite referenced it at all. That is no longer
+# true: `tests/test_chromium_pool_slot_start.py` imports it and drives
+# `ChromiumSlot._start`. The choice still holds, and for a reason that does not
+# depend on the module staying untested: control 1 runs a **standalone probe
+# script** that imports one unrelated module, so nothing this suite does reaches
+# this file inside that probe. What the module has to be is unimported *by the
+# probe*, not unimported by the repository -- stated here because the original
+# phrasing said the latter and would have gone quietly false without any test
+# noticing.
 UNEXECUTED_REPORT_PATH = f"src/{PACKAGE}/scrape/chromium_pool.py"
 
 # The opening of coverage.py's warning for an option it does not know. Spelled
@@ -225,6 +234,11 @@ UNEXECUTED_REPORT_PATH = f"src/{PACKAGE}/scrape/chromium_pool.py"
 # which point the control would stop controlling anything.
 UNRECOGNISED_OPTION = "Unrecognized option"
 EXEMPT_REPORT_PATH = f"src/{PACKAGE}/scrape/nodriver_worker.py"
+
+# The third exempt module: the parent-side process runner. Asserted alongside the
+# other two from the moment it existed, because "the runner is out of the gating
+# view" is the claim its extraction was made to deliver.
+RUNNER_REPORT_PATH = f"src/{PACKAGE}/scrape/worker_runner.py"
 
 
 def _config_path(name: str) -> Path:
@@ -798,9 +812,11 @@ def test_the_base_configuration_reports_an_unexecuted_module_at_zero(
 
     This is control 1, and the one observable that proves ``source_pkgs`` is
     doing its job. Under coverage.py's defaults the report contains only files
-    that were observed executing, so ``chromium_pool.py`` -- which no test
-    imports -- would be absent from the report rather than visibly uncovered,
-    and would drag nothing down.
+    that were observed executing, so ``chromium_pool.py`` -- which the probe
+    script below never imports -- would be absent from the report rather than
+    visibly uncovered, and would drag nothing down. See
+    :data:`UNEXECUTED_REPORT_PATH` for why "the probe never imports it" is the
+    property that matters here, and not "no test imports it".
 
     ``num_statements`` is asserted alongside the zero because a module reported
     with no statements at all would satisfy ``covered_lines == 0`` while proving
@@ -844,8 +860,10 @@ def test_the_gate_configuration_omits_the_modules_with_no_hermetic_seam(
     failed to produce anything at all would otherwise satisfy every absence
     assertion here.
 
-    ``worker_runner.py`` is deliberately not asserted -- it is the module a later
-    step extracts, and does not exist yet.
+    All three exempt modules are asserted, ``worker_runner.py`` included: it was
+    excluded from this check only while it did not exist, and leaving it out now
+    would let the extraction's whole point -- that the runner leaves the gating
+    view -- go unverified.
 
     Args:
         tmp_path: pytest's per-test temporary directory.
@@ -859,7 +877,7 @@ def test_the_gate_configuration_omits_the_modules_with_no_hermetic_seam(
         f"{PROBE_REPORT_PATH}, so its emptiness -- not the omit list -- is what "
         f"the assertions below would be measuring. Reported: {sorted(files)}"
     )
-    for omitted in (UNEXECUTED_REPORT_PATH, EXEMPT_REPORT_PATH):
+    for omitted in (UNEXECUTED_REPORT_PATH, EXEMPT_REPORT_PATH, RUNNER_REPORT_PATH):
         assert omitted not in files, (
             f"{omitted} appears in a report taken under {GATE_CONFIG}; section "
             "10.4 classifies it as having no hermetic seam and requires it out "

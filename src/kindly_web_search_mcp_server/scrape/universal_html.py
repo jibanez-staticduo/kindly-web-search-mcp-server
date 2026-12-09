@@ -1,26 +1,31 @@
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import os
-import subprocess
 import sys
-import time
-from dataclasses import dataclass, field
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
-from .chromium_pool import ChromiumSlot, get_chromium_pool, reuse_enabled
+from .chromium_pool import ChromiumPool, ChromiumSlot, get_chromium_pool, reuse_enabled
 from .extract import extract_content_as_markdown
+from .parent_death import PARENT_PID_ENV
 from .sanitize import sanitize_markdown
+from .worker_runner import (
+    _complete_despite_cancellation,
+    _remove_worker_profile_directory,
+    _run_pipe_probe,
+    _run_worker_command,
+    _worker_was_killed,
+)
 from ..utils.diagnostics import (
     Diagnostics,
     MAX_SAMPLE_CHARS,
-    MAX_STDERR_CHARS,
     mask_env_values,
     sample_data,
     truncate_text,
@@ -148,384 +153,95 @@ def _split_worker_diagnostics(
     return entries, cleaned_text, error_samples
 
 
-@dataclass
-class _StdoutAccumulator:
-    buffer: bytearray = field(default_factory=bytearray)
-    bytes_read: int = 0
-    last_emit_time: float = 0.0
-    last_emit_bytes: int = 0
-
-
-@dataclass
-class _StderrAccumulator:
-    buffer: str = ""
-    tail: str = ""
-    bytes_read: int = 0
-    last_emit_time: float = 0.0
-    last_emit_bytes: int = 0
-    worker_entries: list[dict[str, Any]] = field(default_factory=list)
-    parse_errors: list[str] = field(default_factory=list)
-
-
-STREAM_READ_CHUNK = 16_384
-STREAM_PROGRESS_INTERVAL_SECONDS = 2.0
-STREAM_PROGRESS_MIN_BYTES = 64 * 1024
-STREAM_HEARTBEAT_INTERVAL_SECONDS = 2.0
-PIPE_PROBE_TIMEOUT_SECONDS = 3.0
-PIPE_PROBE_OUTPUT_BYTES = 4 * 1024
-PIPE_PROBE_SAMPLE_LIMIT = 400
-
-
-def _subprocess_launch_options() -> dict[str, Any]:
-    if os.name != "nt":
-        return {}
-    creationflags = 0
-    creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    creationflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    startupinfo = subprocess.STARTUPINFO()
-    if hasattr(subprocess, "STARTF_USESHOWWINDOW"):
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
-    return {"creationflags": creationflags, "startupinfo": startupinfo}
-
-
-def _append_tail_text(existing: str, addition: str, *, limit: int) -> str:
-    if not addition:
-        return existing
-    combined = existing + addition
-    if len(combined) <= limit:
-        return combined
-    return combined[-limit:]
-
-
-def _consume_stderr_line(
-    state: _StderrAccumulator, line: str, *, tail_limit: int
-) -> None:
-    if line == "":
-        return
-    if line.startswith("KINDLY_DIAG "):
-        payload = line[len("KINDLY_DIAG ") :].strip()
-        try:
-            parsed = json.loads(payload)
-        except Exception:
-            if len(state.parse_errors) < 3:
-                sample, _, _ = truncate_text(payload, 200)
-                state.parse_errors.append(sample)
-            return
-        if isinstance(parsed, dict):
-            state.worker_entries.append(parsed)
-        else:
-            if len(state.parse_errors) < 3:
-                sample, _, _ = truncate_text(payload, 200)
-                state.parse_errors.append(sample)
-        return
-    state.tail = _append_tail_text(state.tail, line + "\n", limit=tail_limit)
-
-
-def _finalize_stderr_state(state: _StderrAccumulator, *, tail_limit: int) -> None:
-    if not state.buffer:
-        return
-    line = state.buffer.rstrip("\r")
-    state.buffer = ""
-    _consume_stderr_line(state, line, tail_limit=tail_limit)
-
-
-def _maybe_emit_stream_progress(
-    diagnostics: Diagnostics | None,
-    *,
-    stream: str,
-    bytes_read: int,
-    started: float,
-    last_emit_time: float,
-    last_emit_bytes: int,
-) -> tuple[float, int]:
-    if diagnostics is None:
-        return last_emit_time, last_emit_bytes
-    now = time.monotonic()
-    if last_emit_time == 0.0:
-        last_emit_time = now
-    if (now - last_emit_time) < STREAM_PROGRESS_INTERVAL_SECONDS and (
-        bytes_read - last_emit_bytes
-    ) < STREAM_PROGRESS_MIN_BYTES:
-        return last_emit_time, last_emit_bytes
-    diagnostics.emit(
-        "worker.stream",
-        "Streaming worker output",
-        {
-            "stream": stream,
-            "bytes_read": bytes_read,
-            "elapsed_ms": int((now - started) * 1000),
-        },
-    )
-    return now, bytes_read
-
-
-async def _read_probe_stream(
-    stream: asyncio.StreamReader | None,
-    *,
-    byte_limit: int,
-) -> tuple[bytes, int, float | None]:
-    if stream is None:
-        return b"", 0, None
-    buffer = bytearray()
-    bytes_read = 0
-    first_byte_at: float | None = None
-    while True:
-        chunk = await stream.read(STREAM_READ_CHUNK)
-        if not chunk:
-            break
-        if first_byte_at is None:
-            first_byte_at = time.monotonic()
-        bytes_read += len(chunk)
-        if len(buffer) < byte_limit:
-            remaining = byte_limit - len(buffer)
-            buffer.extend(chunk[:remaining])
-    return bytes(buffer), bytes_read, first_byte_at
-
-
-async def _run_pipe_probe(
+def _build_worker_command(
     *,
     executable: str,
-    env: dict[str, str],
-    diagnostics: Diagnostics,
-) -> None:
-    probe_payload = (
-        "import sys; "
-        f"data='x'*{PIPE_PROBE_OUTPUT_BYTES}; "
-        "sys.stdout.write(data); sys.stdout.flush(); "
-        "sys.stderr.write('probe stderr\\n'); sys.stderr.flush()"
-    )
-    cmd = [executable, "-u", "-c", probe_payload]
-    diagnostics.emit(
-        "worker.pipe_probe_started",
-        "Initiating pipe probe",
-        {
-            "timeout_seconds": PIPE_PROBE_TIMEOUT_SECONDS,
-            "output_bytes": PIPE_PROBE_OUTPUT_BYTES,
-            "executable": executable,
-        },
-    )
-    loop = asyncio.get_running_loop()
-    policy = asyncio.get_event_loop_policy()
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-        **_subprocess_launch_options(),
-    )
-    probe_started = time.monotonic()
-    stdout_task = asyncio.create_task(
-        _read_probe_stream(proc.stdout, byte_limit=PIPE_PROBE_OUTPUT_BYTES)
-    )
-    stderr_task = asyncio.create_task(
-        _read_probe_stream(proc.stderr, byte_limit=PIPE_PROBE_OUTPUT_BYTES)
-    )
-    wait_task = asyncio.create_task(proc.wait())
-    killed = False
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(stdout_task, stderr_task, wait_task),
-            timeout=PIPE_PROBE_TIMEOUT_SECONDS,
+    url: str,
+    referer: str | None,
+    config: UniversalHtmlLoaderConfig,
+    slot: ChromiumSlot | None,
+    browser_executable_path: str | None,
+    unpooled_user_data_dir: str | None = None,
+) -> list[str]:
+    """Build the command line that runs the nodriver worker child process.
+
+    Pure: every input is a parameter, including the interpreter, so the result
+    depends on nothing ambient. That is what makes the command shape assertable
+    without spawning anything — see ``tests/test_worker_command_builder.py``.
+
+    The returned list is also emitted verbatim into the ``worker.spawn``
+    diagnostics entry, which is returned to the caller in the MCP response.
+    Redacting the ``--url`` value there belongs to the diagnostics sanitization
+    work, not here.
+
+    Args:
+        executable: Absolute path to the Python interpreter that runs the child.
+            Taken as a parameter rather than read from :data:`sys.executable` so
+            a test can tell "emits what it was given" from "emits the running
+            interpreter".
+        url: The page the worker should render.
+        referer: Referer header for the worker to send, or ``None``. An empty
+            string is treated as absent, matching the shipped behaviour.
+        config: Loader configuration supplying the user agent and the render
+            wait, the latter rendered as text because argv admits no other type.
+        slot: A pooled Chromium slot to attach to, or ``None`` to let the worker
+            start its own browser. The slot's own ``browser_executable_path`` is
+            deliberately not read: the parent's resolved path wins, because that
+            is the path the parent also propagates through the child's
+            environment.
+        browser_executable_path: Browser binary the worker should launch, or
+            ``None`` to let it resolve one itself.
+        unpooled_user_data_dir: Profile directory the caller has created for a
+            worker that will launch its own browser, or ``None``. Read **only**
+            when ``slot`` is ``None``, so the two sources of this one flag are
+            mutually exclusive by construction rather than by a convention a
+            caller has to remember: a pooled run gets the slot's own directory,
+            an unpooled run gets the caller's, and neither can shadow the other.
+            Like every other input it arrives as a parameter — this function
+            creates nothing and its result still depends on nothing ambient.
+
+    Returns:
+        The full argv, interpreter first, ready for
+        :func:`asyncio.create_subprocess_exec`.
+    """
+    # The invariant part: which interpreter runs which module against which URL.
+    command = [
+        executable,
+        "-m",
+        "kindly_web_search_mcp_server.scrape.nodriver_worker",
+        "--url",
+        url,
+        "--user-agent",
+        config.user_agent,
+        "--wait-seconds",
+        str(config.wait_seconds),
+    ]
+    if referer:
+        command.extend(["--referer", referer])
+
+    # Attach to a pooled browser when one was acquired; the port can still be
+    # unassigned, and zero is what the worker reads as "not yet known".
+    if slot is not None:
+        command.extend(
+            [
+                "--remote-host",
+                slot.host,
+                "--remote-port",
+                str(slot.port or 0),
+                "--reuse-browser",
+            ]
         )
-    except asyncio.TimeoutError as exc:
-        for task in (stdout_task, stderr_task, wait_task):
-            task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.gather(stdout_task, stderr_task, wait_task)
-        await _terminate_process_tree(proc)
-        killed = True
-        diagnostics.emit(
-            "worker.pipe_probe_error",
-            "Pipe probe timed out",
-            {
-                "error": type(exc).__name__,
-                "detail": str(exc),
-                "killed": killed,
-                "event_loop": loop.__class__.__name__,
-                "event_loop_policy": policy.__class__.__name__,
-                "elapsed_ms": int((time.monotonic() - probe_started) * 1000),
-            },
-        )
-        return
-    except Exception as exc:
-        for task in (stdout_task, stderr_task, wait_task):
-            task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.gather(stdout_task, stderr_task, wait_task)
-        await _terminate_process_tree(proc)
-        killed = True
-        diagnostics.emit(
-            "worker.pipe_probe_error",
-            "Pipe probe failed",
-            {
-                "error": type(exc).__name__,
-                "detail": str(exc),
-                "killed": killed,
-                "event_loop": loop.__class__.__name__,
-                "event_loop_policy": policy.__class__.__name__,
-                "elapsed_ms": int((time.monotonic() - probe_started) * 1000),
-            },
-        )
-        return
+        if slot.user_data_dir is not None:
+            command.extend(["--user-data-dir", slot.user_data_dir.name])
+    # An unpooled worker used to create this directory inside itself, where a
+    # killed worker could never remove it again. The caller owns it now, and
+    # this branch is how the worker is told so.
+    elif unpooled_user_data_dir is not None:
+        command.extend(["--user-data-dir", unpooled_user_data_dir])
 
-    stdout_bytes, stdout_len, stdout_first = stdout_task.result()
-    stderr_bytes, stderr_len, stderr_first = stderr_task.result()
-    stdout_sample, stdout_truncated, stdout_sample_len = truncate_text(
-        stdout_bytes.decode("utf-8", errors="replace"), PIPE_PROBE_SAMPLE_LIMIT
-    )
-    stderr_sample, stderr_truncated, stderr_sample_len = truncate_text(
-        stderr_bytes.decode("utf-8", errors="replace"), PIPE_PROBE_SAMPLE_LIMIT
-    )
-    diagnostics.emit(
-        "worker.pipe_probe",
-        "Pipe probe completed",
-        {
-            "stdout_len": stdout_len,
-            "stderr_len": stderr_len,
-            "stdout_sample": stdout_sample,
-            "stderr_sample": stderr_sample,
-            "stdout_sample_len": stdout_sample_len,
-            "stderr_sample_len": stderr_sample_len,
-            "stdout_truncated": stdout_truncated,
-            "stderr_truncated": stderr_truncated,
-            "exit_code": proc.returncode,
-            "time_to_first_stdout_ms": (
-                None
-                if stdout_first is None
-                else int((stdout_first - probe_started) * 1000)
-            ),
-            "time_to_first_stderr_ms": (
-                None
-                if stderr_first is None
-                else int((stderr_first - probe_started) * 1000)
-            ),
-            "elapsed_ms": int((time.monotonic() - probe_started) * 1000),
-            "event_loop": loop.__class__.__name__,
-            "event_loop_policy": policy.__class__.__name__,
-        },
-    )
-
-
-async def _read_stdout_stream(
-    stream: asyncio.StreamReader | None,
-    state: _StdoutAccumulator,
-    *,
-    diagnostics: Diagnostics | None,
-    started: float,
-) -> None:
-    if stream is None:
-        return
-    while True:
-        chunk = await stream.read(STREAM_READ_CHUNK)
-        if not chunk:
-            break
-        state.buffer.extend(chunk)
-        state.bytes_read += len(chunk)
-        state.last_emit_time, state.last_emit_bytes = _maybe_emit_stream_progress(
-            diagnostics,
-            stream="stdout",
-            bytes_read=state.bytes_read,
-            started=started,
-            last_emit_time=state.last_emit_time,
-            last_emit_bytes=state.last_emit_bytes,
-        )
-
-
-async def _read_stderr_stream(
-    stream: asyncio.StreamReader | None,
-    state: _StderrAccumulator,
-    *,
-    diagnostics: Diagnostics | None,
-    started: float,
-    tail_limit: int,
-) -> None:
-    if stream is None:
-        return
-    while True:
-        chunk = await stream.read(STREAM_READ_CHUNK)
-        if not chunk:
-            break
-        state.bytes_read += len(chunk)
-        text = chunk.decode("utf-8", errors="replace")
-        state.buffer += text
-        while True:
-            newline_index = state.buffer.find("\n")
-            if newline_index < 0:
-                break
-            line = state.buffer[:newline_index].rstrip("\r")
-            state.buffer = state.buffer[newline_index + 1 :]
-            _consume_stderr_line(state, line, tail_limit=tail_limit)
-        state.last_emit_time, state.last_emit_bytes = _maybe_emit_stream_progress(
-            diagnostics,
-            stream="stderr",
-            bytes_read=state.bytes_read,
-            started=started,
-            last_emit_time=state.last_emit_time,
-            last_emit_bytes=state.last_emit_bytes,
-        )
-
-
-async def _emit_worker_heartbeat(
-    proc: asyncio.subprocess.Process,
-    stdout_state: _StdoutAccumulator,
-    stderr_state: _StderrAccumulator,
-    *,
-    diagnostics: Diagnostics | None,
-    started: float,
-) -> None:
-    if diagnostics is None:
-        return
-    while proc.returncode is None:
-        diagnostics.emit(
-            "worker.heartbeat",
-            "Worker heartbeat",
-            {
-                "stdout_bytes": stdout_state.bytes_read,
-                "stderr_bytes": stderr_state.bytes_read,
-                "elapsed_ms": int((time.monotonic() - started) * 1000),
-            },
-        )
-        await asyncio.sleep(STREAM_HEARTBEAT_INTERVAL_SECONDS)
-
-
-async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is not None:
-        return
-
-    if os.name == "nt":
-        with contextlib.suppress(Exception):
-            proc.terminate()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=1.5)
-        if proc.returncode is None and proc.pid is not None:
-            with contextlib.suppress(Exception):
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/T",
-                    "/F",
-                    "/PID",
-                    str(proc.pid),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(killer.wait(), timeout=2.0)
-                if killer.returncode is None:
-                    with contextlib.suppress(Exception):
-                        killer.kill()
-                if killer.returncode not in (0, None):
-                    with contextlib.suppress(Exception):
-                        proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
-        return
-
-    with contextlib.suppress(Exception):
-        proc.kill()
-    with contextlib.suppress(Exception):
-        await proc.wait()
+    if browser_executable_path:
+        command.extend(["--browser-executable-path", browser_executable_path])
+    return command
 
 
 async def fetch_html_via_nodriver(
@@ -547,399 +263,305 @@ async def fetch_html_via_nodriver(
     - The worker writes only HTML to stdout; all incidental output is discarded in the worker.
     """
 
-    base_cmd = [
-        sys.executable,
-        "-m",
-        "kindly_web_search_mcp_server.scrape.nodriver_worker",
-        "--url",
-        url,
-        "--user-agent",
-        config.user_agent,
-        "--wait-seconds",
-        str(config.wait_seconds),
-    ]
-    if referer:
-        base_cmd.extend(["--referer", referer])
-
     pool = None
     slot = None
-    use_pool = reuse_enabled()
-    if use_pool:
+    # Bound before the `try`, because the `finally` that removes it has to see
+    # it on every path -- including one that raises between the acquisition and
+    # the assignment below.
+    unpooled_user_data_dir: str | None = None
+    # Set when the worker was *killed* rather than allowed to exit, which means
+    # its own `_cleanup` never ran and the pooled browser still holds the page it
+    # was navigating. See `.system_design/SYSTEM_DESIGN.md` §1.4.
+    worker_was_killed = False
+    # The acquisition sits inside the try whose `finally` returns the slot,
+    # rather than before it. A slot acquired and then abandoned by a raise is
+    # never queued again, and repeated occurrences starve the pool down to the
+    # cold-browser fallback.
+    try:
+        if reuse_enabled():
+            try:
+                pool = await get_chromium_pool(diagnostics=diagnostics)
+                slot = await pool.acquire(
+                    user_agent=config.user_agent, diagnostics=diagnostics
+                )
+            except Exception as exc:
+                if diagnostics:
+                    diagnostics.emit(
+                        "pool.error",
+                        "Failed to acquire pooled Chromium",
+                        {"error": type(exc).__name__},
+                    )
+                slot = None
+
+        browser_executable_path = _resolve_browser_executable_path()
+        # No slot means the worker would otherwise create this itself and then
+        # be killed before it could remove it -- which is the disk half of the
+        # orphaned-browser leak. `mkdtemp` rather than `TemporaryDirectory`:
+        # ownership is explicit here, and a finalizer that fires on garbage
+        # collection is exactly the mechanism that failed in the worker.
+        if slot is None:
+            unpooled_user_data_dir = tempfile.mkdtemp(prefix="kindly-nodriver-")
+        cmd = _build_worker_command(
+            executable=sys.executable,
+            url=url,
+            referer=referer,
+            config=config,
+            slot=slot,
+            browser_executable_path=browser_executable_path,
+            unpooled_user_data_dir=unpooled_user_data_dir,
+        )
+
+        env = _maybe_add_src_to_pythonpath(dict(os.environ))
+        # On Linux the worker asks the kernel to kill it if this process dies first.
+        env[PARENT_PID_ENV] = str(os.getpid())
+
+        # Ensure nodriver can find the browser: if we have a resolved browser path,
+        # propagate it via environment variables that nodriver recognizes.
+        if browser_executable_path:
+            env["KINDLY_BROWSER_EXECUTABLE_PATH"] = browser_executable_path
+            env["BROWSER_EXECUTABLE_PATH"] = browser_executable_path
+            env["CHROME_BIN"] = browser_executable_path
+
+        if diagnostics and diagnostics.enabled:
+            env["KINDLY_DIAGNOSTICS"] = "1"
+            env["KINDLY_REQUEST_ID"] = diagnostics.request_id
+        _ensure_no_proxy_localhost_env(env)
+
+        if diagnostics and diagnostics.enabled:
+            env["PYTHONUNBUFFERED"] = "1"
+            diagnostics.emit(
+                "worker.diagnostics_state",
+                "Diagnostics state check",
+                {
+                    "enabled": diagnostics.enabled,
+                    "type": diagnostics.__class__.__name__,
+                    "probe_will_run": diagnostics.enabled,
+                },
+            )
+            await _run_pipe_probe(
+                executable=sys.executable,
+                env=env,
+                diagnostics=diagnostics,
+            )
+
+        def _emit_worker_spawn(active_cmd: list[str]) -> None:
+            if diagnostics is None:
+                return
+            env_snapshot = {
+                "KINDLY_BROWSER_EXECUTABLE_PATH": env.get(
+                    "KINDLY_BROWSER_EXECUTABLE_PATH", ""
+                ),
+                "KINDLY_HTML_TOTAL_TIMEOUT_SECONDS": env.get(
+                    "KINDLY_HTML_TOTAL_TIMEOUT_SECONDS", ""
+                ),
+                "KINDLY_NODRIVER_RETRY_ATTEMPTS": env.get(
+                    "KINDLY_NODRIVER_RETRY_ATTEMPTS", ""
+                ),
+                "KINDLY_NODRIVER_RETRY_BACKOFF_SECONDS": env.get(
+                    "KINDLY_NODRIVER_RETRY_BACKOFF_SECONDS", ""
+                ),
+                "KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS": env.get(
+                    "KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS", ""
+                ),
+                "KINDLY_NODRIVER_SNAP_BACKOFF_MULTIPLIER": env.get(
+                    "KINDLY_NODRIVER_SNAP_BACKOFF_MULTIPLIER", ""
+                ),
+                "KINDLY_NODRIVER_ENSURE_NO_PROXY_LOCALHOST": env.get(
+                    "KINDLY_NODRIVER_ENSURE_NO_PROXY_LOCALHOST", ""
+                ),
+                "NO_PROXY": env.get("NO_PROXY", ""),
+                "no_proxy": env.get("no_proxy", ""),
+                "HTTP_PROXY": env.get("HTTP_PROXY", ""),
+                "HTTPS_PROXY": env.get("HTTPS_PROXY", ""),
+            }
+            diagnostics.emit(
+                "worker.spawn",
+                "Launching nodriver worker",
+                {
+                    "url": url,
+                    "referer": referer or "",
+                    "user_agent": config.user_agent,
+                    "wait_seconds": config.wait_seconds,
+                    "cmd": active_cmd,
+                    "env": mask_env_values(env_snapshot),
+                },
+            )
+
+        _emit_worker_spawn(cmd)
+
+        def _exception_message_chain(exc: Exception) -> str:
+            parts: list[str] = []
+            seen: set[int] = set()
+            current: BaseException | None = exc
+            while current is not None and id(current) not in seen:
+                seen.add(id(current))
+                detail = str(current)
+                if detail:
+                    parts.append(detail)
+                current = current.__cause__ or current.__context__
+            return " | ".join(parts).lower()
+
+        def _pool_error_requires_restart(exc: Exception) -> bool:
+            message = _exception_message_chain(exc)
+            patterns = (
+                "nodriver worker failed",
+                "protocol exception",
+                "no browser is open",
+                "failed to open new tab",
+                "failed to create pooled target",
+                "failed to connect to pooled browser",
+                "devtools endpoint did not become ready",
+                "connection refused",
+            )
+            return any(pattern in message for pattern in patterns)
+
+        async def _run_worker_noting_kills(active_cmd: list[str]) -> str:
+            """Run the worker, noting a kill that leaves the pooled tab open.
+
+            Wraps *both* worker runs rather than only the first. The restart path
+            below runs the worker a second time, and that run can time out too;
+            a flag set at one call site would leave the replacement slot dirty --
+            the same defect, one retry later.
+
+            Args:
+                active_cmd: The worker argv to run.
+
+            Returns:
+                The worker's stdout, as `_run_worker_command` returns it.
+
+            Raises:
+                BaseException: Whatever the run raised, unchanged. The kill is
+                    recorded on the way past, so the caller still sees the
+                    failure it needs rather than a report about the browser.
+            """
+            nonlocal worker_was_killed
+            try:
+                return await _run_worker_command(
+                    active_cmd,
+                    env=env,
+                    default_timeout_seconds=config.total_timeout_seconds,
+                    diagnostics=diagnostics,
+                )
+            # `BaseException`, because a cancellation is one and is half of what
+            # this exists to catch. The runner classifies it: this module is held
+            # to importing no process primitives, so it cannot name the types.
+            except BaseException as exc:
+                if _worker_was_killed(exc):
+                    worker_was_killed = True
+                raise
+
         try:
-            pool = await get_chromium_pool(diagnostics=diagnostics)
+            return await _run_worker_noting_kills(cmd)
+        except Exception as exc:
+            if slot is None or pool is None:
+                raise
+            if not _pool_error_requires_restart(exc):
+                raise
+            if diagnostics:
+                diagnostics.emit(
+                    "pool.slot_restart",
+                    "Restarting pooled Chromium after worker failure",
+                    {
+                        "slot_id": slot.slot_id,
+                        "error": type(exc).__name__,
+                        "detail": _exception_message_chain(exc),
+                    },
+                )
+            # Hand the stale slot back exactly once, with no path on which the
+            # `finally` below returns it a second time. The order of these four
+            # statements is load-bearing at every step. Terminate first, so a
+            # terminate that raises leaves the slot still bound and the
+            # `finally` recovers it. Release next, so a release that raises does
+            # the same. Clear the local name only *after* the release and
+            # *before* the re-acquire, so a re-acquire that raises finds nothing
+            # left to release. `ChromiumPool.release` is an unconditional
+            # `queue.put` with no membership check, so a slot queued twice hands
+            # one browser, and one profile directory, to two concurrent callers.
+            #
+            # `slot = None` is not a dead write. The next statement rebinds it --
+            # but only if that statement returns.
+            stale = slot
+            await stale.terminate()
+            await pool.release(stale, diagnostics=diagnostics)
+            slot = None
             slot = await pool.acquire(
                 user_agent=config.user_agent, diagnostics=diagnostics
             )
-        except Exception as exc:
-            if diagnostics:
-                diagnostics.emit(
-                    "pool.error",
-                    "Failed to acquire pooled Chromium",
-                    {"error": type(exc).__name__},
-                )
-            slot = None
-    if slot is None:
-        use_pool = False
-
-    def _compose_cmd(active_slot: ChromiumSlot | None) -> list[str]:
-        cmd = list(base_cmd)
-        if active_slot is not None:
-            cmd.extend(
-                [
-                    "--remote-host",
-                    active_slot.host,
-                    "--remote-port",
-                    str(active_slot.port or 0),
-                    "--reuse-browser",
-                ]
+            if slot is None:
+                raise
+            cmd = _build_worker_command(
+                executable=sys.executable,
+                url=url,
+                referer=referer,
+                config=config,
+                slot=slot,
+                # Always `None` here: this block is unreachable without a slot
+                # (`if slot is None or pool is None: raise`, above), so the
+                # replacement slot's own directory is what the worker gets.
+                # Passed rather than omitted so the two call sites cannot drift.
+                unpooled_user_data_dir=unpooled_user_data_dir,
+                browser_executable_path=browser_executable_path,
             )
-            if active_slot.user_data_dir is not None:
-                cmd.extend(["--user-data-dir", active_slot.user_data_dir.name])
-        if browser_executable_path:
-            cmd.extend(["--browser-executable-path", browser_executable_path])
-        return cmd
-
-    browser_executable_path = _resolve_browser_executable_path()
-    cmd = _compose_cmd(slot)
-
-    env = _maybe_add_src_to_pythonpath(dict(os.environ))
-
-    # Ensure nodriver can find the browser: if we have a resolved browser path,
-    # propagate it via environment variables that nodriver recognizes.
-    if browser_executable_path:
-        env["KINDLY_BROWSER_EXECUTABLE_PATH"] = browser_executable_path
-        env["BROWSER_EXECUTABLE_PATH"] = browser_executable_path
-        env["CHROME_BIN"] = browser_executable_path
-
-    if diagnostics and diagnostics.enabled:
-        env["KINDLY_DIAGNOSTICS"] = "1"
-        env["KINDLY_REQUEST_ID"] = diagnostics.request_id
-    _ensure_no_proxy_localhost_env(env)
-
-    if diagnostics and diagnostics.enabled:
-        env["PYTHONUNBUFFERED"] = "1"
-        diagnostics.emit(
-            "worker.diagnostics_state",
-            "Diagnostics state check",
-            {
-                "enabled": diagnostics.enabled,
-                "type": diagnostics.__class__.__name__,
-                "probe_will_run": diagnostics.enabled,
-            },
-        )
-        await _run_pipe_probe(
-            executable=sys.executable,
-            env=env,
-            diagnostics=diagnostics,
-        )
-
-    def _emit_worker_spawn(active_cmd: list[str]) -> None:
-        if diagnostics is None:
-            return
-        env_snapshot = {
-            "KINDLY_BROWSER_EXECUTABLE_PATH": env.get(
-                "KINDLY_BROWSER_EXECUTABLE_PATH", ""
-            ),
-            "KINDLY_HTML_TOTAL_TIMEOUT_SECONDS": env.get(
-                "KINDLY_HTML_TOTAL_TIMEOUT_SECONDS", ""
-            ),
-            "KINDLY_NODRIVER_RETRY_ATTEMPTS": env.get(
-                "KINDLY_NODRIVER_RETRY_ATTEMPTS", ""
-            ),
-            "KINDLY_NODRIVER_RETRY_BACKOFF_SECONDS": env.get(
-                "KINDLY_NODRIVER_RETRY_BACKOFF_SECONDS", ""
-            ),
-            "KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS": env.get(
-                "KINDLY_NODRIVER_DEVTOOLS_READY_TIMEOUT_SECONDS", ""
-            ),
-            "KINDLY_NODRIVER_SNAP_BACKOFF_MULTIPLIER": env.get(
-                "KINDLY_NODRIVER_SNAP_BACKOFF_MULTIPLIER", ""
-            ),
-            "KINDLY_NODRIVER_ENSURE_NO_PROXY_LOCALHOST": env.get(
-                "KINDLY_NODRIVER_ENSURE_NO_PROXY_LOCALHOST", ""
-            ),
-            "NO_PROXY": env.get("NO_PROXY", ""),
-            "no_proxy": env.get("no_proxy", ""),
-            "HTTP_PROXY": env.get("HTTP_PROXY", ""),
-            "HTTPS_PROXY": env.get("HTTPS_PROXY", ""),
-        }
-        diagnostics.emit(
-            "worker.spawn",
-            "Launching nodriver worker",
-            {
-                "url": url,
-                "referer": referer or "",
-                "user_agent": config.user_agent,
-                "wait_seconds": config.wait_seconds,
-                "cmd": active_cmd,
-                "env": mask_env_values(env_snapshot),
-            },
-        )
-
-    _emit_worker_spawn(cmd)
-
-    async def _run_worker() -> str:
-        started = time.monotonic()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            **_subprocess_launch_options(),
-        )
-        stdout_state: _StdoutAccumulator | None = None
-        stderr_state: _StderrAccumulator | None = None
-        stdout_task: asyncio.Task[None] | None = None
-        stderr_task: asyncio.Task[None] | None = None
-        wait_task: asyncio.Task[int] | None = None
-        heartbeat_task: asyncio.Task[None] | None = None
-        if diagnostics:
-            loop = asyncio.get_running_loop()
-            policy = asyncio.get_event_loop_policy()
-            diagnostics.emit(
-                "worker.process_started",
-                "Worker process started",
-                {
-                    "pid": proc.pid,
-                    "event_loop": loop.__class__.__name__,
-                    "event_loop_policy": policy.__class__.__name__,
-                },
-            )
-
-        try:
-            raw_timeout = (
-                os.environ.get("KINDLY_HTML_TOTAL_TIMEOUT_SECONDS") or ""
-            ).strip()
-            used_default = False
-            invalid = False
-            parsed_value = config.total_timeout_seconds
-            try:
-                if raw_timeout:
-                    parsed_value = float(raw_timeout)
-                else:
-                    used_default = True
-            except ValueError:
-                used_default = True
-                invalid = True
-            if parsed_value <= 0:
-                used_default = True
-                invalid = True
-                parsed_value = config.total_timeout_seconds
-            clamped = False
-            timeout_seconds = max(1.0, min(parsed_value, 600.0))
-            clamped = timeout_seconds != parsed_value
-            if diagnostics:
-                diagnostics.emit(
-                    "worker.timeout_budget_parent",
-                    "Resolved worker timeout budget",
-                    {
-                        "raw_value": raw_timeout,
-                        "clamped_value": timeout_seconds,
-                        "effective_timeout_seconds": timeout_seconds,
-                        "clamped": clamped,
-                        "used_default": used_default,
-                        "invalid": invalid,
-                        "default_seconds": config.total_timeout_seconds,
-                    },
-                )
-            stdout_state = _StdoutAccumulator()
-            stderr_state = _StderrAccumulator()
-            stdout_task = asyncio.create_task(
-                _read_stdout_stream(
-                    proc.stdout, stdout_state, diagnostics=diagnostics, started=started
-                )
-            )
-            stderr_task = asyncio.create_task(
-                _read_stderr_stream(
-                    proc.stderr,
-                    stderr_state,
-                    diagnostics=diagnostics,
-                    started=started,
-                    tail_limit=MAX_STDERR_CHARS,
-                )
-            )
-            heartbeat_task = asyncio.create_task(
-                _emit_worker_heartbeat(
-                    proc,
-                    stdout_state,
-                    stderr_state,
-                    diagnostics=diagnostics,
-                    started=started,
-                )
-            )
-            wait_task = asyncio.create_task(proc.wait())
-            await asyncio.wait_for(
-                asyncio.gather(stdout_task, stderr_task, heartbeat_task, wait_task),
-                timeout=timeout_seconds,
-            )
-        except asyncio.TimeoutError:
-            for task in (stdout_task, stderr_task, heartbeat_task, wait_task):
-                if task is not None:
-                    task.cancel()
-            for task in (stdout_task, stderr_task, heartbeat_task, wait_task):
-                if task is None:
-                    continue
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-            await _terminate_process_tree(proc)
-            if stderr_state is not None:
-                _finalize_stderr_state(stderr_state, tail_limit=MAX_STDERR_CHARS)
-                if diagnostics and stderr_state.worker_entries:
-                    diagnostics.entries.extend(stderr_state.worker_entries)
-                if diagnostics and stderr_state.parse_errors:
-                    diagnostics.emit(
-                        "worker.diag_parse_error",
-                        "Failed to parse worker diagnostics",
-                        {"samples": stderr_state.parse_errors},
-                    )
-            if diagnostics:
-                stderr_tail = stderr_state.tail if stderr_state is not None else ""
-                stdout_len = stdout_state.bytes_read if stdout_state is not None else 0
-                stderr_sample, stderr_truncated, stderr_len = truncate_text(
-                    stderr_tail, MAX_STDERR_CHARS
-                )
-                diagnostics.emit(
-                    "worker.timeout",
-                    "Nodriver worker timed out",
-                    {
-                        "timeout_seconds": timeout_seconds,
-                        "runtime_ms": int((time.monotonic() - started) * 1000),
-                        "stderr_len": stderr_len,
-                        "stderr_sample": stderr_sample,
-                        "stderr_truncated": stderr_truncated,
-                        "stdout_len": stdout_len,
-                    },
-                )
-            raise
-        except asyncio.CancelledError:
-            for task in (stdout_task, stderr_task, heartbeat_task, wait_task):
-                if task is not None:
-                    task.cancel()
-            for task in (stdout_task, stderr_task, heartbeat_task, wait_task):
-                if task is None:
-                    continue
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-            await _terminate_process_tree(proc)
-            if diagnostics:
-                diagnostics.emit("worker.cancelled", "Nodriver worker cancelled", {})
-            raise
-
-        if stderr_state is None or stdout_state is None:
-            raise RuntimeError("nodriver worker streams unavailable")
-
-        _finalize_stderr_state(stderr_state, tail_limit=MAX_STDERR_CHARS)
-        if diagnostics and stderr_state.worker_entries:
-            diagnostics.entries.extend(stderr_state.worker_entries)
-        if diagnostics and stderr_state.parse_errors:
-            diagnostics.emit(
-                "worker.diag_parse_error",
-                "Failed to parse worker diagnostics",
-                {"samples": stderr_state.parse_errors},
-            )
-
-        if proc.returncode != 0:
-            detail = stderr_state.tail
-            if diagnostics:
-                stderr_sample, stderr_truncated, stderr_len = truncate_text(
-                    detail, MAX_STDERR_CHARS
-                )
-                diagnostics.emit(
-                    "worker.exit",
-                    "Nodriver worker failed",
-                    {
-                        "exit_code": proc.returncode,
-                        "stderr_len": stderr_len,
-                        "stderr_sample": stderr_sample,
-                        "stderr_truncated": stderr_truncated,
-                        "runtime_ms": int((time.monotonic() - started) * 1000),
-                    },
-                )
-            raise RuntimeError(
-                f"nodriver worker failed (exit={proc.returncode}): {detail or 'unknown error'}"
-            )
-
-        if diagnostics:
-            if stderr_state.tail:
-                stderr_sample, stderr_truncated, stderr_len = truncate_text(
-                    stderr_state.tail, MAX_STDERR_CHARS
-                )
-                diagnostics.emit(
-                    "worker.stderr",
-                    "Nodriver worker stderr output",
-                    {
-                        "stderr_len": stderr_len,
-                        "stderr_sample": stderr_sample,
-                        "stderr_truncated": stderr_truncated,
-                        "runtime_ms": int((time.monotonic() - started) * 1000),
-                    },
-                )
-            diagnostics.emit(
-                "worker.stdout",
-                "Nodriver worker completed",
-                {
-                    "stdout_len": stdout_state.bytes_read,
-                    "runtime_ms": int((time.monotonic() - started) * 1000),
-                },
-            )
-
-        return bytes(stdout_state.buffer).decode("utf-8", errors="ignore")
-
-    def _exception_message_chain(exc: Exception) -> str:
-        parts: list[str] = []
-        seen: set[int] = set()
-        current: BaseException | None = exc
-        while current is not None and id(current) not in seen:
-            seen.add(id(current))
-            detail = str(current)
-            if detail:
-                parts.append(detail)
-            current = current.__cause__ or current.__context__
-        return " | ".join(parts).lower()
-
-    def _pool_error_requires_restart(exc: Exception) -> bool:
-        message = _exception_message_chain(exc)
-        patterns = (
-            "nodriver worker failed",
-            "protocol exception",
-            "no browser is open",
-            "failed to open new tab",
-            "failed to create pooled target",
-            "failed to connect to pooled browser",
-            "devtools endpoint did not become ready",
-            "connection refused",
-        )
-        return any(pattern in message for pattern in patterns)
-
-    try:
-        return await _run_worker()
-    except Exception as exc:
-        if slot is None or pool is None:
-            raise
-        if not _pool_error_requires_restart(exc):
-            raise
-        if diagnostics:
-            diagnostics.emit(
-                "pool.slot_restart",
-                "Restarting pooled Chromium after worker failure",
-                {
-                    "slot_id": slot.slot_id,
-                    "error": type(exc).__name__,
-                    "detail": _exception_message_chain(exc),
-                },
-            )
-        await slot.terminate()
-        await pool.release(slot, diagnostics=diagnostics)
-        slot = await pool.acquire(user_agent=config.user_agent, diagnostics=diagnostics)
-        if slot is None:
-            raise
-        cmd = _compose_cmd(slot)
-        _emit_worker_spawn(cmd)
-        return await _run_worker()
+            _emit_worker_spawn(cmd)
+            return await _run_worker_noting_kills(cmd)
     finally:
-        if slot is not None and pool is not None:
-            await pool.release(slot, diagnostics=diagnostics)
+        # Each cleanup runs to the end even when this request is being
+        # cancelled: under the MCP SDK's cancel scopes the cancellation is
+        # re-delivered at every await, which would otherwise cut the terminate
+        # short and skip the release (a lost slot) or the profile removal.
+        try:
+            if slot is not None and pool is not None:
+                await _complete_despite_cancellation(
+                    _recycle_and_release(
+                        pool,
+                        slot,
+                        terminate_first=worker_was_killed,
+                        diagnostics=diagnostics,
+                    )
+                )
+        finally:
+            # A sibling of the release, never inside it. Nested under the pooled
+            # branch this would run only for pooled runs -- the one case that must
+            # delete nothing, because the directory belongs to a browser that is
+            # still running and will serve the next caller.
+            if unpooled_user_data_dir is not None:
+                await _complete_despite_cancellation(
+                    _remove_worker_profile_directory(
+                        unpooled_user_data_dir, diagnostics=diagnostics
+                    )
+                )
+
+
+async def _recycle_and_release(
+    pool: ChromiumPool,
+    slot: ChromiumSlot,
+    *,
+    terminate_first: bool,
+    diagnostics: Diagnostics | None,
+) -> None:
+    """Return a pooled slot, terminating its browser first if the worker was killed.
+
+    Args:
+        pool: The pool the slot came from.
+        slot: The slot to return.
+        terminate_first: Whether the worker was killed, leaving the browser on
+            the page it was navigating.
+        diagnostics: Where to record the recycle and the release, or ``None``.
+    """
+    # Terminate *before* the release: released first, the queue can hand
+    # the dirty browser to a waiting caller before the terminate lands.
+    if terminate_first:
+        if diagnostics:
+            diagnostics.emit(
+                "pool.slot_recycled",
+                "Recycling pooled Chromium after a killed worker",
+                {"slot_id": slot.slot_id},
+            )
+        # Suppressed because this runs from a `finally`: a raise here would
+        # replace the timeout the caller actually needs to see.
+        with contextlib.suppress(Exception):
+            await slot.terminate()
+    await pool.release(slot, diagnostics=diagnostics)
 
 
 def _apply_markdown_cap(

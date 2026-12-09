@@ -11,8 +11,25 @@ __pycache__/
 /codex_session.txt
 /CLAUDE.md
 /REQUIREMENTS.md
+/.requirements/
 /.claude/
 /research/
+
+# Claude review run artifacts. `claude-code-review.yml` writes these into the
+# working tree of its checkout (they are then uploaded as run artifacts), and
+# anyone reproducing the prompt-assembly steps locally creates them too. Left
+# untracked they read as an unexplained dirty tree -- the reviewer itself
+# reports them as one.
+/changed_files.txt
+/conversation.md
+# The unbudgeted complete copy the reviewer reads with its own tools. Listed by
+# exact path like its sibling above -- neither entry matches the other.
+/conversation-full.md
+/review_prompt.md
+# Everything the review steps write for the artifact upload: the findings, the
+# diagnostics, the execution record, the redaction ledger and the bridge
+# timeline.
+/artifacts/
 
 # Coverage artefacts. Shipping `.coveragerc` is what makes a local `coverage run`
 # the expected thing to do, so these start appearing now. `.coverage.*` covers the
@@ -22,3 +39,17 @@ __pycache__/
 /coverage.json
 /coverage.xml
 /htmlcov/
+
+# Hypothesis's example database. The property test in
+# `tests/test_url_parser_exclusivity.py` is the repository's first Hypothesis
+# user, so this directory starts appearing with it. It is a local cache of
+# failing examples to replay -- valuable on the machine that found them,
+# meaningless anywhere else, and it must never be what makes a suite green.
+/.hypothesis/
+
+# `uv run` writes a lock as a side effect, and `git add -A` then commits it. The
+# documented install path re-resolves from PyPI and ignores a lock, so a
+# committed one is a second resolution authority contradicting `pyproject.toml`'s
+# bounds -- see the comment there, TEST_SUITE.md section 1.3, and
+# `tests/test_dependency_constraints.py`. It arrived that way once.
+uv.lock
